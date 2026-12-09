@@ -453,7 +453,8 @@ mod tests {
     /// counts/(°/s), so one count means 3.48× as much rotation as the official block's.
     #[test]
     fn gyro_scale_is_configurable() {
-        let mut official = SflpDecoder::with_gyro_scale(OrientationFilter::IDENTITY, DEFAULT_LSB_PER_DPS);
+        let mut official =
+            SflpDecoder::with_gyro_scale(OrientationFilter::IDENTITY, DEFAULT_LSB_PER_DPS);
         let mut coarse = SflpDecoder::with_gyro_scale(
             OrientationFilter::IDENTITY,
             16.4, // 61 mdps/LSB
@@ -488,7 +489,10 @@ mod tests {
                 d.decode(&block);
             }
             let out = d.decode(&block);
-            assert!(out.gyro[0].is_finite() && out.gyro[0] > 0.0, "{bad} → {out:?}");
+            assert!(
+                out.gyro[0].is_finite() && out.gyro[0] > 0.0,
+                "{bad} → {out:?}"
+            );
         }
     }
 }

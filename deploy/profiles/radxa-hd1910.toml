@@ -1,0 +1,107 @@
+# Radxa Zero 3W + official RPI Robot HAT + Feetech HD-1910 + a bus IMU board.
+#
+# A *minimal* robotd.toml, not a copy of `deploy/robotd.toml`: every key omitted here takes its
+# built-in default, which is why this file is short and stays readable. The full annotated
+# default is installed beside it as `robotd.toml.full` for reference — do not edit that copy,
+# it is not the one robotd reads.
+#
+# What differs from a stock board, and why each line has to be here:
+#
+#   protocol          the HAT carries Feetech SCS/STS v1 on the servo pins, not Dynamixel 2.0.
+#                     Without this robotd opens the Dynamixel backend and every servo looks
+#                     absent.
+#   baud_rate         1 Mbps: this is the Feetech factory rate, the rate every HD-1910 ships
+#                     at, and the rate the IMU module's firmware is fixed at — so nothing on
+#                     the chain needs re-provisioning to talk to this board.
+#   p_scale           Feetech's P register is 0-254 and is not the XL330's kP. 0.5 against
+#                     `gain = 40` below gives an effective P of 20. That is deliberately
+#                     *outside* the 2.5-10 band the HD-1910 policies were trained against — it
+#                     is what this robot needs, measured on the bench 2026-12-04: at P 6 the
+#                     legs reach 1-4° of a 13° target and a standing hold diverges to 22 347 mA
+#                     in 1.4 s, where P 20 tracks to 3° and runs the whole window at 5 713 mA
+#                     mean, 16 698 mA peak, no joint over 3 A. See
+#                     `microduck_rl/doc_cerik/policy上板测试记录.md` §14.
+#   gain              200 (the XL330 default) would put P at 100, five times the value above.
+#                     The servos buzz and fight their limits.
+#   action_scale      1.1, not the 1.0 the HD-1910 policies were trained at. Measured across
+#                     1.0 / 1.1 / 1.3: 1.0 and 1.1 both hold for 7 s and track to 3.1-3.5°, 1.1
+#                     marginally the better of the two, while 1.3 draws 42 374 mA inside a
+#                     second. Neither produces displacement by itself — the step this robot can
+#                     afford is smaller than the policy asks for — so this is the ceiling the
+#                     hardware tolerates, not a fix. The per-mode defaults (0.9 walking, plus
+#                     0.5/0.7 low-pass) are the XL330 prototype's and would shrink every step by
+#                     10% and lag the head.
+#   gyro_lsb_per_dps  16.4 for DK_IMU2TTL, whose firmware rescales the LSM6DSV16X's own
+#                     ±500 dps counts (57.1429) to a legacy convention — verified in its SDK
+#                     binary as `raw x 287 / 1000`. Leaving the default here reads angular
+#                     velocity at 28.7% of the truth and nothing reports an error.
+#   mount             the zero3 mounting: the board sits so the trunk is a +90 degree rotation
+#                     about Y from the chip's axes. Wrong by 90 degrees and the robot believes
+#                     it is falling over while standing still, which no electrical check catches.
+#                     Verify with `robotctl monitor`: upright [0,0,-1], nose down [+1,0,0],
+#                     on its side [0,±1,0].
+#
+# Nothing here is HD-1910-specific in the `duck-control` sense — the daemon knows one set of
+# joint conventions — so if the actuators are replaced with XL330s, the two `[bus]` lines are
+# what change.
+
+[board]
+version = "zero3"
+
+[bus]
+port = "/dev/ttyS2"
+protocol = "feetech-sts"
+
+[bus.feetech]
+baud_rate = 1000000
+# `directions` is already -1 on all fifteen joints by default, and `p_scale` is spelled out
+# because a rebuilt leg or a different horn spline flips one entry, and this is the file
+# someone will be reading when it happens.
+p_scale = 0.5
+
+[bus.imu]
+source = "bus"
+device_id = 200
+gyro_lsb_per_dps = 16.4
+mount = [0.7071067811865476, 0.0, 0.7071067811865476, 0.0]
+
+[policy]
+# Trained against P = 5 with DR on (0.5, 2.0), i.e. 2.5-10 on the wire. This robot does not run
+# in that band: at P 6 the legs reach 1-4° of a 13° target and a standing hold diverges to
+# 22 347 mA in 1.4 s, where P 20 tracks to 3° and runs the whole window steadily. Raised on the
+# bench 2026-12-04 against `microduck_rl/doc_cerik/policy上板测试记录.md` §14. Being outside
+# the trained band is the finding, not an oversight — a policy trained for this actuator is the
+# remaining work.
+gain = 40
+action_scale = 1.1
+head_lowpass = 1.0
+legs_lowpass = 1.0
+# The beak on this head bottoms out at 0° in the joint's own frame, not the prototype's -5°.
+# Left at the default the servo is commanded past its stop and sits there at ~740 mA with
+# nothing moving, for as long as a policy drives (measured 2026-12-03: 736 mA while walking,
+# 6 mA the moment the target is reachable). Mechanical, not electrical: the beak opens and
+# closes freely by hand.
+mouth_closed_deg = 0.0
+# The handover step scales with `action_scale`, and 400 ms stopped being enough somewhere
+# between 0.2 (peak 4 986 mA, clean 8 s) and 0.5 (9 737 mA in 0.31 s, watchdog tripped) on the
+# bench 2026-12-04. 1500 ms spreads the same step over ~75 ticks so bring-up does not need a
+# higher current limit. Shorten it once the full scale is characterised.
+soft_start_ms = 1500
+
+[safety]
+# Both gains here go through the same `p_scale` as the policy gain, and both were left at the
+# XL330 defaults -- 50 and 160 against a policy gain of 200 -- which on this robot landed at
+# P 25 and P 80: 2.5x and 8x the top of the band above. The fall sequence exists to land
+# *soft*, so the proportion is the thing to keep, not the numbers: 12 x 0.25 = 3 and
+# 12 x 0.8 = 10, the same ratios the prototype had.
+#
+# Deliberately *not* rescaled when the policy gain went 12 -> 40 on 2026-12-04. These two are
+# absolute soft-landing stiffnesses whose point is to sit *under* the walking stiffness;
+# following the ratio up would drive a fallen robot at P 8 and P 32, which is the 8x-the-band
+# failure measured below. Against the policy's P 20 they are 0.075x and 0.25x of it.
+#
+# Measured before the change (2026-12-03): a fallen robot was driven at P 80 for the 600 ms
+# pose ramp, i.e. 13x the walking stiffness, with all fifteen servos pushing against the
+# floor. That is a current draw, and it is what a small buck converter dies of.
+gain_limp           = 3
+limp_fall_pose_gain = 10

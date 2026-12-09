@@ -45,7 +45,7 @@ use std::time::Duration;
 
 use rustypot::servo::feetech::sts3215::Sts3215Controller;
 
-use crate::imu::{ImuData, SflpDecoder, IMU_BLOCK_LEN};
+use crate::imu::{IMU_BLOCK_LEN, ImuData, SflpDecoder};
 use crate::io::{
     Census, ImuStale, IoError, JointTargets, Result, RobotIo, Sensors, ServoIdentity, SlowSensors,
 };
@@ -275,10 +275,7 @@ impl BusImu {
         }
     }
 
-    fn observe<E: std::fmt::Display>(
-        &mut self,
-        read: std::result::Result<Vec<Vec<u8>>, E>,
-    ) {
+    fn observe<E: std::fmt::Display>(&mut self, read: std::result::Result<Vec<Vec<u8>>, E>) {
         let block = match read {
             Ok(blocks) if blocks.len() == 1 && blocks[0].len() >= IMU_BLOCK_LEN => {
                 let mut raw = [0u8; IMU_BLOCK_LEN];
@@ -912,7 +909,9 @@ impl RobotIo for FeetechIo {
         // fifteen-servo read already had to be split (see `READ_GROUPS`), and sixteen devices
         // in one turnaround was never measured on this wire.
         if let Some(id) = self.bus_imu.as_ref().map(|imu| imu.id) {
-            let read = self.controller.sync_read_raw_data(&[id], READ_ADDR, READ_LEN);
+            let read = self
+                .controller
+                .sync_read_raw_data(&[id], READ_ADDR, READ_LEN);
             if let Some(imu) = self.bus_imu.as_mut() {
                 imu.observe(read);
             }
@@ -1413,7 +1412,11 @@ mod tests {
             imu.observe(ok(imu_block(164)));
         }
         let ten_dps_rad = 10.0 * PI / 180.0;
-        assert!((imu.last.gyro[0] - ten_dps_rad).abs() < 1e-3, "{:?}", imu.last);
+        assert!(
+            (imu.last.gyro[0] - ten_dps_rad).abs() < 1e-3,
+            "{:?}",
+            imu.last
+        );
         assert_eq!(imu.failures, 0);
         assert!(imu.decoder.ready(), "a live quaternion makes it ready");
     }

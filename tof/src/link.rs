@@ -20,7 +20,10 @@ use robotd_params::board::Board;
 /// answer on a board provisioned before that rule existed. Trying both means a
 /// board that predates the rule still finds its sensor, and the log says which
 /// path answered.
-pub const BUS_CANDIDATES: [&str; 2] = ["/dev/i2c-pihat", "/dev/i2c-3"];
+///
+/// `/dev/i2c-0` is the last-resort candidate, for a board provisioned before either of
+/// those rules existed.
+pub const BUS_CANDIDATES: [&str; 3] = ["/dev/i2c-pihat", "/dev/i2c-3", "/dev/i2c-0"];
 
 /// I²C addresses to try when none was named.
 ///
@@ -108,7 +111,7 @@ mod tests {
     #[test]
     fn a_zero3_sweeps_its_i2c_buses_and_addresses() {
         let links = candidates(Board::Zero3, None, None, None);
-        assert_eq!(links.len(), 4);
+        assert_eq!(links.len(), 6, "three buses × two addresses");
         assert_eq!(
             links[0],
             Link::I2c {
@@ -117,6 +120,12 @@ mod tests {
             }
         );
         assert!(links.iter().all(|l| matches!(l, Link::I2c { .. })));
+        assert!(
+            links
+                .iter()
+                .any(|l| matches!(l, Link::I2c { bus, .. } if bus == Path::new("/dev/i2c-0"))),
+            "the last-resort bus is in the sweep"
+        );
     }
 
     #[test]

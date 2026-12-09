@@ -403,6 +403,31 @@ first phase instead, and the reboot does the work. On the direct path, `install.
 command in its closing report and `robotctl` names it on the failure rather than sending you to
 `systemctl status`, which would show two perfectly healthy daemons.
 
+## Per-build configuration profiles
+
+`deploy/robotd.toml` is the exhaustive reference, and every value in it is a default. A robot
+whose servos or IMU are not the prototype's starts from one of the profiles in `deploy/profiles/`
+instead, installed as `/etc/robot/robotd.toml`:
+
+```
+deploy/profiles/radxa-hd1910.toml   Radxa Zero 3W + Robot HAT + 15 Feetech HD-1910 servos
+                                    + a DK_IMU2TTL board on the servo bus
+```
+
+A profile is a **minimal** file on purpose: every key it omits takes its built-in default, so it
+reads as the list of decisions that differ from the prototype rather than a copy of this one. The
+numbers in it are bench measurements with their conditions written beside them — read the whole
+file before changing any of them, because several are deliberately *outside* the range the
+policies were trained in and saying so is the point (`robotd-params/src/lib.rs` asserts the
+values, so a typo fails `cargo test -p robotd-params` rather than a robot).
+
+Copy it into place over the reference file; do not merge the two:
+
+```bash
+sudo install -m 0644 deploy/profiles/radxa-hd1910.toml /etc/robot/robotd.toml
+sudo systemctl restart robotd
+```
+
 ## Where logs go, and what survives a reboot
 
 Every daemon logs to **stderr**, which systemd captures into the journal. Level is

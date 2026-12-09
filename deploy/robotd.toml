@@ -119,6 +119,79 @@ hz = 50
 # them back, so off costs the robot nothing but the information.
 # publish_velocity_and_load = true
 
+# Which wire protocol the servos speak: "dynamixel-xl330" (Protocol 2.0, the XL330 builds) or
+# "feetech-sts" (Feetech's SCS/STS v1, the HD-1910 builds). Everything above `RobotIo` is
+# protocol-agnostic, so this value is the whole of what picks a backend — and a Feetech bus
+# opened as Dynamixel looks exactly like a robot with no servos plugged in.
+# protocol = "dynamixel-xl330"
+
+# `[bus.feetech]` — read only when `protocol = "feetech-sts"`. See `deploy/profiles/
+# radxa-hd1910.toml` for the values a working HD-1910 robot runs.
+
+# Sign applied to each joint's position and velocity, in `JOINT_IDS` order: fifteen entries, 1 or
+# -1. HD-1910 counts the opposite way from the XL330 on every joint of a stock build, so all
+# fifteen are -1. It is a list rather than a constant because a replacement servo, a different
+# horn spline or a rebuilt leg can be the other way round, and the control loop must not know.
+# directions = [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+
+# Scales a policy gain (`[policy] gain`, nominally 200) into Feetech's 0-254 P register.
+# Feetech's P is not the XL330's kP in disguise: calibrate it on the bench with a step response.
+# 0.5 against a gain of 40 puts P at 20, which is where an HD-1910 build was measured to track
+# 13° targets to 3° and hold without saturating.
+# p_scale = 0.5
+
+# Milliamps per `present_current` count. An STS reports 6.5 mA units; a custom model may not.
+# current_ma_per_unit = 6.5
+
+# How long to leave a servo alone after a reboot instruction. Feetech takes about 800 ms and
+# sends no status packet, so a shorter wait reads a booting servo as a broken one.
+# reboot_settle_ms = 1000
+
+# Bus speed in bit/s, and the speed every servo must be at — the startup check rewrites the
+# servos to match it. 1 Mbps is Feetech's factory rate: every HD-1910 ships at it, a
+# DK_IMU2TTL board's firmware is fixed at it, and the Radxa Zero 3W's UART produces it exactly,
+# so nothing on the chain has to be re-provisioned. A replacement servo dropped onto the chain
+# answers as ID 1 at this rate and is adopted without any rate change first.
+# baud_rate = 1000000
+
+# `[bus.imu]` — where the body IMU is and what its block means. Only a Feetech build reads it:
+# a Dynamixel board's IMU rides the bus at ID 200 with a fixed scale and is read in the same
+# transaction, so this section is ignored on `protocol = "dynamixel-xl330"`.
+
+# "bus" (the imu_to_dxl / DK_IMU2TTL board answers as a servo at `device_id`), "i2c" (a bare
+# LSM6DSV16X on the adapter in `[bus.lsm6dsv16x]`), or "none".
+# source = "bus"
+
+# The device ID the bus IMU answers at. 200 on every board seen so far.
+# device_id = 200
+
+# Gyro counts per degree/second in the block. 57.1429 is the LSM6DSV16X's own ±500 dps scale,
+# which the official imu_to_dxl block carries; DK_IMU2TTL reports 16.4 because its firmware
+# rescales the same chip into a legacy convention. Getting this wrong raises no error at all —
+# it hands the policy an angular velocity that is silently 3.5x off, which reads as a gait that
+# needs tuning and never gets better.
+# gyro_lsb_per_dps = 57.142857142857146
+
+# Sensor-to-trunk mounting rotation, scalar-first [w, x, y, z]. This is a property of how the
+# board sits on the robot: the default is the `zero3` mounting, a +90 degree rotation about Y
+# from the chip's axes. Wrong by 90 degrees, and the robot believes it is falling while standing
+# still — no electrical check catches it. Verify with `robotctl monitor`: upright [0, 0, -1],
+# nose down [+1, 0, 0], on its side [0, ±1, 0].
+# mount = [0.7071067811865476, 0.0, 0.7071067811865476, 0.0]
+
+# `[bus.lsm6dsv16x]` — read only when `[bus.imu] source = "i2c"`. The chip is served on its own
+# thread rather than the servo bus, so a slow I2C read cannot cost a control tick.
+
+# The I2C adapter it is on. A udev symlink is the stable name: the bus number changes with the
+# overlay a board boots.
+# bus = "/dev/i2c-0"
+
+# 7-bit I2C address: 0x6a or 0x6b, depending on how the module's SA0 pin is strapped.
+# address = 106
+
+# Sensor-to-trunk mounting rotation, the same convention as `[bus.imu] mount`.
+# mount = [1.0, 0.0, 0.0, 0.0]
+
 [update_gate]
 # What decides `healthy`, and therefore what the update system rolls back on.
 #

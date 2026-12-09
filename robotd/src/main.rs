@@ -18,6 +18,7 @@
 //! publishes and never calls into the loop — a wedged loop reports itself unhealthy rather
 //! than hanging the caller.
 
+mod body_imu;
 mod chorale;
 mod control;
 mod emotion;
@@ -135,6 +136,34 @@ const RATE_WINDOW: Duration = Duration::from_secs(1);
 /// whether the button did anything, slow enough that a robot going from limp to standing does not
 /// snap. Not a parameter yet — one number with no evidence that anyone wants a different one.
 const HOME_RAMP: Duration = Duration::from_secs(2);
+
+/// How long the written target takes to walk from where the joints are to what the policy asks
+/// for, on the tick a policy takes over, when `policy.soft_start_ms` is unset.
+///
+/// **The handover used to be a step, and a step at a position gain is amps.** Measured on the
+/// HD-1910 bench 2026-12-03: the first tick after `robot.enable` asked for 5-8 more degrees than
+/// the joints were at, which drew 15 A across the bus (2.9 A on one joint) and took four ticks
+/// to decay. Four hundred milliseconds is long enough to spread that over twenty ticks and short
+/// enough that nobody notices the robot hesitating. Nothing about the policy changes: it still
+/// sees the real state and still gets its own target, it is just approached rather than jumped to.
+///
+/// **It is the default rather than the value** because the step it spreads scales with
+/// `action_scale`: 400 ms held the handover to 4 A at 0.2 and did not at 0.5, where the same
+/// handover drew 9.7 A (bench, 2026-12-04). Bring-up past 0.2 lengthens the ramp through
+/// `policy.soft_start_ms` instead of raising the supply's protection.
+const POLICY_SOFT_START: Duration = Duration::from_millis(400);
+
+/// The handover ramp to actually use: `policy.soft_start_ms`, floored at one control tick so a
+/// zero or a negative in the file cannot divide the ramp away, and falling back to
+/// [`POLICY_SOFT_START`] when unset or not finite.
+fn soft_start_duration(configured_ms: Option<f64>, tick: Duration) -> Duration {
+    match configured_ms {
+        Some(ms) if ms.is_finite() && ms >= tick.as_secs_f64() * 1000.0 => {
+            Duration::from_secs_f64(ms / 1000.0)
+        }
+        _ => POLICY_SOFT_START,
+    }
+}
 
 /// Smoothing on the reported battery voltage. At one sample per [`RATE_WINDOW`] this is a
 /// ~10 s time constant, which is what makes the number readable: the raw voltage sags
@@ -814,6 +843,15 @@ struct RobotState {
     /// run is still growing whenever the next sample lands.
     imu_stale_run: AtomicU64,
     imu_ready: AtomicBool,
+    /// The body IMU's own view of itself, once the control thread has started one.
+    ///
+    /// Preferred over the three mirrors above whenever it is present, because its reader thread
+    /// maintains them continuously while they are only refreshed once a second by the control
+    /// loop — and the loop does not exist until the servo bus answers. On a bench with the
+    /// servos unplugged `robot.health` would otherwise call a working IMU "not ready" forever.
+    /// Stays empty on a board whose IMU lives on the servo bus (Dynamixel), where the loop's
+    /// copy is the only one there is.
+    body_imu: ArcSwapOption<body_imu::BodyImuHealth>,
     shutdown: AtomicBool,
     /// What `robot.flashlight` last asked for, as [`leds::Flashlight`] stores it.
     flashlight: AtomicU8,
@@ -992,6 +1030,7 @@ impl RobotState {
             imu_stale_blocks: AtomicU64::new(0),
             imu_stale_run: AtomicU64::new(0),
             imu_ready: AtomicBool::new(false),
+            body_imu: ArcSwapOption::empty(),
             shutdown: AtomicBool::new(false),
             flashlight: AtomicU8::new(0),
             flashlight_level: std::sync::atomic::AtomicU16::new(leds::FULL),
@@ -1044,6 +1083,22 @@ impl RobotState {
         // system's inputs and may only reflect what a *release* can be blamed for. The rest
         // is a description of the robot for whoever is looking at it, and it travels on the
         // same answer because a robot behaving oddly is asked exactly one question, once.
+        // The body IMU answers for itself whenever a source is installed: its reader thread
+        // maintains these continuously, so they are true before the loop's first tick and stay
+        // true if the loop never starts. A board whose IMU rides the servo bus has no such
+        // source and keeps the loop-published copy.
+        let imu = match self.body_imu.load().as_ref() {
+            Some(live) => (
+                live.ready(),
+                live.stale_blocks(),
+                live.consecutive_stale_blocks(),
+            ),
+            None => (
+                self.imu_ready.load(Ordering::Relaxed),
+                self.imu_stale_blocks.load(Ordering::Relaxed),
+                self.imu_stale_run.load(Ordering::Relaxed),
+            ),
+        };
         let describe =
             |healthy: bool, degraded: bool, reason: Option<String>| proto::HealthResult {
                 healthy,
@@ -1069,9 +1124,9 @@ impl RobotState {
                     missing: self.bus_missing.load().as_ref().clone(),
                 },
                 imu: Some(proto::ImuHealth {
-                    ready: self.imu_ready.load(Ordering::Relaxed),
-                    stale_blocks: self.imu_stale_blocks.load(Ordering::Relaxed),
-                    consecutive_stale_blocks: self.imu_stale_run.load(Ordering::Relaxed),
+                    ready: imu.0,
+                    stale_blocks: imu.1,
+                    consecutive_stale_blocks: imu.2,
                     missing: self.imu_missing.load(Ordering::Relaxed),
                 }),
             };
@@ -1463,6 +1518,7 @@ fn run_init(params: &Params, duration: Duration) -> ExitCode {
         0,
         &mut Vec::new(),
         &mut adopted,
+        None,
     );
     // The daemon is stopped while `init` runs — it holds the same lock — so the book is this
     // process's to write.
@@ -1584,7 +1640,44 @@ fn spawn_control_thread(
                 // The voice works while the bus does not: a robot waiting on unplugged servos
                 // still quacks. Stopped before the loop starts, which then owns the speaker.
                 let waiting_voice = WaitingVoice::start(&params, Arc::clone(&intents));
-                let io = open_bus_waiting(&bus, &state).await;
+                // A bus IMU is read by the control loop's own `sync_read`, so nothing is
+                // started here; only the I²C chip needs a thread. Started before the bus loop
+                // and outliving it: the I²C IMU is not on the servo bus, so it must not be
+                // born again on every retry of the loop below. It reports not-ready until it
+                // has fused something, so a robot with its sensor unplugged still walks.
+                let i2c_imu = if bus.imu.source == params::ImuSourceKind::I2c {
+                    let imu = body_imu::Lsm6dsv16x::spawn(
+                        &bus.lsm6dsv16x.bus,
+                        bus.lsm6dsv16x.address,
+                        bus.lsm6dsv16x.mount,
+                    );
+                    tracing::info!(at = imu.label(), "body IMU source started");
+                    // Before the bus loop, so `robot.health` can answer about the IMU even
+                    // while that loop is still retrying — which is exactly when someone asks.
+                    state.body_imu.store(Some(Arc::new(imu.health())));
+                    Some(imu)
+                } else {
+                    None
+                };
+                // Which bus this daemon is actually about to open. `robotd.toml` is written by
+                // an installer and edited by hand, and the two ways to be wrong — the wrong
+                // protocol, or a baud rate the servos are not set to — both look like "no
+                // servos on the bus" from outside. Printed once, before the first attempt.
+                match bus.protocol {
+                    params::BusProtocol::FeetechSts => tracing::info!(
+                        port = %bus.port,
+                        protocol = "feetech-sts",
+                        baud_rate = bus.feetech.baud_rate,
+                        p_scale = bus.feetech.p_scale,
+                        "opening the servo bus"
+                    ),
+                    params::BusProtocol::DynamixelXl330 => tracing::info!(
+                        port = %bus.port,
+                        protocol = "dynamixel-xl330",
+                        "opening the servo bus"
+                    ),
+                }
+                let io = open_bus_waiting(&bus, &state, i2c_imu.as_ref()).await;
                 drop(waiting_voice);
                 if let Some(io) = io {
                     control_loop(io, state, intents, params, params_path, period, poweroff).await;
@@ -1658,8 +1751,16 @@ impl Drop for WaitingVoice {
 }
 
 /// The real bus on the board; a fake elsewhere, so `open_bus_waiting` has one signature.
+///
+/// An enum rather than a trait object: the two backends have different inherent methods
+/// (the replacement-servo path, the register check) and the control loop is generic over
+/// [`duck_control::RobotIo`] anyway, so `match` in a handful of forwarders costs nothing and
+/// keeps `Safety` monomorphic.
 #[cfg(target_os = "linux")]
-type BusIo = duck_control::bus::DynamixelIo;
+pub enum BusIo {
+    Dynamixel(duck_control::bus::DynamixelIo),
+    Feetech(duck_control::bus_feetech::FeetechIo),
+}
 #[cfg(not(target_os = "linux"))]
 type BusIo = FakeIo;
 
@@ -1704,6 +1805,190 @@ fn take_census<T: RobotIo>(safety: &mut duck_control::safety::Safety<T>, state: 
     state.imu_missing.store(imu_missing, Ordering::Relaxed);
 }
 
+#[cfg(target_os = "linux")]
+impl BusIo {
+    fn set_imu_mount(&mut self, mount: [f64; 4]) {
+        // Only the Dynamixel backend takes its mount from the board: its IMU board is on the
+        // bus, and the board determines how it sits. A Feetech robot's mount comes from
+        // `[bus.imu] mount` (bus board) or `[bus.lsm6dsv16x] mount` (I²C chip), because the
+        // module's mounting is a property of that build rather than of the SBC.
+        if let Self::Dynamixel(io) = self {
+            io.set_imu_mount(mount);
+        }
+    }
+
+    fn check_registers(&mut self) -> duck_control::io::Result<usize> {
+        match self {
+            Self::Dynamixel(io) => io.check_registers(),
+            Self::Feetech(io) => io.check_registers(),
+        }
+    }
+
+    fn set_impact_guard(&mut self, guard: duck_control::model::ImpactGuard) {
+        // An STS has no impact guard register; `bus.impact_guard` is a Dynamixel firmware
+        // feature and is reported as unsupported rather than silently ignored on a Feetech bus.
+        match self {
+            Self::Dynamixel(io) => io.set_impact_guard(guard),
+            Self::Feetech(_) => {}
+        }
+    }
+
+    fn missing_servos(&mut self) -> duck_control::io::Result<Vec<u8>> {
+        match self {
+            Self::Dynamixel(io) => io.missing_servos(),
+            Self::Feetech(io) => io.missing_servos(),
+        }
+    }
+
+    fn imu_answers(&mut self) -> duck_control::io::Result<bool> {
+        match self {
+            Self::Dynamixel(io) => io.imu_answers(),
+            Self::Feetech(io) => io.imu_answers(),
+        }
+    }
+
+    fn adopt_replacement(&mut self, id: u8) -> duck_control::io::Result<bool> {
+        match self {
+            Self::Dynamixel(io) => io.adopt_replacement(id),
+            Self::Feetech(io) => io.adopt_replacement(id),
+        }
+    }
+
+    fn interpolate_to(
+        &mut self,
+        target: &[f64; duck_control::NUM_JOINTS],
+        duration: std::time::Duration,
+        step: std::time::Duration,
+    ) -> duck_control::io::Result<()> {
+        match self {
+            Self::Dynamixel(io) => io.interpolate_to(target, duration, step),
+            Self::Feetech(io) => io.interpolate_to(target, duration, step),
+        }
+    }
+
+    fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
+        match self {
+            Self::Dynamixel(io) => io.set_torque(on),
+            Self::Feetech(io) => io.set_torque(on),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl duck_control::RobotIo for BusIo {
+    fn read(&mut self) -> duck_control::io::Result<duck_control::Sensors> {
+        match self {
+            Self::Dynamixel(io) => io.read(),
+            Self::Feetech(io) => io.read(),
+        }
+    }
+
+    fn write(&mut self, targets: &duck_control::JointTargets) -> duck_control::io::Result<()> {
+        match self {
+            Self::Dynamixel(io) => io.write(targets),
+            Self::Feetech(io) => io.write(targets),
+        }
+    }
+
+    fn set_gain(&mut self, kp: u16) -> duck_control::io::Result<()> {
+        match self {
+            Self::Dynamixel(io) => io.set_gain(kp),
+            Self::Feetech(io) => io.set_gain(kp),
+        }
+    }
+
+    fn set_goal_pwm(&mut self, pwm: u16) -> duck_control::io::Result<()> {
+        match self {
+            Self::Dynamixel(io) => duck_control::RobotIo::set_goal_pwm(io, pwm),
+            // Deliberately the default: an STS has no duty register. See `bus_feetech`.
+            Self::Feetech(io) => duck_control::RobotIo::set_goal_pwm(io, pwm),
+        }
+    }
+
+    fn set_torque(&mut self, on: bool) -> duck_control::io::Result<()> {
+        match self {
+            Self::Dynamixel(io) => duck_control::RobotIo::set_torque(io, on),
+            Self::Feetech(io) => duck_control::RobotIo::set_torque(io, on),
+        }
+    }
+
+    fn reboot(&mut self, id: u8) -> duck_control::io::Result<()> {
+        match self {
+            Self::Dynamixel(io) => io.reboot(id),
+            Self::Feetech(io) => io.reboot(id),
+        }
+    }
+
+    fn slow_sensors(&mut self) -> duck_control::io::Result<duck_control::SlowSensors> {
+        match self {
+            Self::Dynamixel(io) => io.slow_sensors(),
+            Self::Feetech(io) => io.slow_sensors(),
+        }
+    }
+
+    fn imu_stale(&self) -> duck_control::io::ImuStale {
+        match self {
+            Self::Dynamixel(io) => io.imu_stale(),
+            Self::Feetech(io) => io.imu_stale(),
+        }
+    }
+
+    fn imu_ready(&self) -> bool {
+        match self {
+            Self::Dynamixel(io) => io.imu_ready(),
+            Self::Feetech(io) => io.imu_ready(),
+        }
+    }
+
+    fn measures_velocity(&self) -> bool {
+        match self {
+            Self::Dynamixel(io) => io.measures_velocity(),
+            Self::Feetech(io) => duck_control::RobotIo::measures_velocity(io),
+        }
+    }
+
+    fn measures_load(&self) -> bool {
+        match self {
+            Self::Dynamixel(io) => io.measures_load(),
+            Self::Feetech(io) => duck_control::RobotIo::measures_load(io),
+        }
+    }
+
+    fn hardware_errors(
+        &mut self,
+    ) -> duck_control::io::Result<Option<[u8; duck_control::NUM_JOINTS]>> {
+        match self {
+            Self::Dynamixel(io) => io.hardware_errors(),
+            Self::Feetech(io) => io.hardware_errors(),
+        }
+    }
+
+    fn servo_identity(
+        &mut self,
+    ) -> duck_control::io::Result<Option<[duck_control::io::ServoIdentity; duck_control::NUM_JOINTS]>>
+    {
+        match self {
+            Self::Dynamixel(io) => io.servo_identity(),
+            Self::Feetech(io) => io.servo_identity(),
+        }
+    }
+
+    fn impact_guard(&mut self) -> duck_control::io::Result<Option<[u8; duck_control::NUM_JOINTS]>> {
+        match self {
+            Self::Dynamixel(io) => io.impact_guard(),
+            // The default: an STS has no impact guard register, so there is nothing to mask.
+            Self::Feetech(io) => duck_control::RobotIo::impact_guard(io),
+        }
+    }
+
+    fn census(&mut self) -> duck_control::io::Result<Option<duck_control::Census>> {
+        match self {
+            Self::Dynamixel(io) => io.census(),
+            Self::Feetech(io) => io.census(),
+        }
+    }
+}
+
 /// Open and verify the bus, waiting for a robot to answer.
 ///
 /// Same reasoning as [`adopt_startup_pose`], one step earlier: an unpowered board cannot
@@ -1711,7 +1996,11 @@ fn take_census<T: RobotIo>(safety: &mut duck_control::safety::Safety<T>, state: 
 /// one to abandon the control loop over.
 ///
 /// Returns `None` only if shutdown is requested while waiting.
-async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo> {
+async fn open_bus_waiting(
+    bus: &params::Bus,
+    state: &RobotState,
+    imu: Option<&body_imu::Lsm6dsv16x>,
+) -> Option<BusIo> {
     let mut attempt = 0u32;
 
     while !state.shutdown.load(Ordering::Relaxed) {
@@ -1720,7 +2009,7 @@ async fn open_bus_waiting(bus: &params::Bus, state: &RobotState) -> Option<BusIo
         let mut missing = Vec::new();
         let mut imu_missing = false;
         let mut adopted = None;
-        let opened = open_bus(bus, state.board, attempt, &mut missing, &mut adopted);
+        let opened = open_bus(bus, state.board, attempt, &mut missing, &mut adopted, imu);
         // Written down whether or not the rest of the bring-up works: the servo is in the joint
         // now, flashed to its ID, and the next attempt will not see it as new.
         if let Some(id) = adopted {
@@ -1795,12 +2084,13 @@ fn open_bus(
     attempt: u32,
     missing: &mut Vec<u8>,
     adopted: &mut Option<u8>,
+    imu: Option<&body_imu::Lsm6dsv16x>,
 ) -> Option<BusIo> {
     // First attempt and every thirtieth — about one line per 30 s while waiting.
     let loud = attempt == 0 || attempt.is_multiple_of(STARTUP_READ_LOG_EVERY);
     let port = bus.port.as_str();
 
-    let mut io = match duck_control::bus::DynamixelIo::open(port, bus.fast_sync_read) {
+    let mut io = match open_backend(bus, imu) {
         Ok(io) => io,
         Err(e) => {
             if loud {
@@ -1844,6 +2134,81 @@ fn open_bus(
         }
     }
     Some(io)
+}
+
+/// Open whichever backend `[bus] protocol` names.
+#[cfg(target_os = "linux")]
+fn open_backend(
+    bus: &params::Bus,
+    imu: Option<&body_imu::Lsm6dsv16x>,
+) -> duck_control::io::Result<BusIo> {
+    match bus.protocol {
+        params::BusProtocol::DynamixelXl330 => {
+            // The XL330 build's IMU is always on the bus at ID 200, read in the same
+            // transaction. `[bus.imu]` cannot turn it off, so saying so beats a config file
+            // that appears to have an effect it does not.
+            if bus.imu.source != params::ImuSourceKind::Bus {
+                tracing::warn!(
+                    source = ?bus.imu.source,
+                    "the Dynamixel bus reads its IMU board in the same transaction; \
+                     [bus.imu] source is ignored on this protocol"
+                );
+            }
+            duck_control::bus::DynamixelIo::open(&bus.port, bus.fast_sync_read)
+                .map(BusIo::Dynamixel)
+        }
+        params::BusProtocol::FeetechSts => {
+            let mut directions = [-1i8; duck_control::NUM_JOINTS];
+            for (joint, slot) in directions.iter_mut().enumerate() {
+                *slot = bus.feetech.direction(joint);
+            }
+            // `[bus.imu] source = "bus"`: the board answers as a servo, so its configuration
+            // reaches the backend rather than being installed as an `ImuSource`. Logged at
+            // open because a wrong gyro scale is otherwise indistinguishable from a policy
+            // that behaves badly for reasons nobody can see.
+            let bus_imu = match bus.imu.source {
+                params::ImuSourceKind::Bus => {
+                    // Once, not per attempt: `open_backend` is retried about twice a second
+                    // until the servos answer, and this line is a property of the config, not
+                    // news about the bus.
+                    static LOGGED: std::sync::Once = std::sync::Once::new();
+                    LOGGED.call_once(|| {
+                        tracing::info!(
+                            id = bus.imu.device_id,
+                            lsb_per_dps = bus.imu.gyro_lsb_per_dps,
+                            mount = ?bus.imu.mount,
+                            "body IMU on the servo bus"
+                        );
+                    });
+                    Some(duck_control::bus_feetech::FeetechImu {
+                        device_id: bus.imu.device_id,
+                        mount: bus.imu.mount,
+                        lsb_per_dps: bus.imu.gyro_lsb_per_dps,
+                    })
+                }
+                params::ImuSourceKind::I2c | params::ImuSourceKind::None => None,
+            };
+            let mut io = duck_control::bus_feetech::FeetechIo::open(
+                &bus.port,
+                duck_control::bus_feetech::FeetechConfig {
+                    directions,
+                    p_scale: bus.feetech.p_scale,
+                    current_ma_per_unit: bus.feetech.current_ma_per_unit,
+                    reboot_settle: std::time::Duration::from_millis(bus.feetech.reboot_settle_ms),
+                    baud_rate: bus.feetech.baud_rate,
+                    imu: bus_imu,
+                },
+            )?;
+            // The chip is not on the servo bus, so nothing about opening the servos can say
+            // whether it answered. The reader thread belongs to the daemon, not to this
+            // `FeetechIo` — see `body_imu`'s note on why spawning here would put a fresh
+            // thread behind every retry of `open_bus_waiting`.
+            if let Some(imu) = imu {
+                io.set_imu_source(Box::new(imu.handle()));
+            }
+            Ok(BusIo::Feetech(io))
+        }
+    }
 }
 
 /// Does the IMU board answer, now that every servo has?
@@ -1963,6 +2328,7 @@ fn open_bus(
     _attempt: u32,
     _missing: &mut Vec<u8>,
     _adopted: &mut Option<u8>,
+    _imu: Option<&body_imu::Lsm6dsv16x>,
 ) -> Option<BusIo> {
     tracing::error!("no bus on this platform; use --fake");
     None
@@ -2580,6 +2946,9 @@ async fn control_loop<T: RobotIo>(
     let mut bus_drops_quiet = 0u32;
     let mut bus_drops_window = 0u32;
     let mut was_driving = false;
+    // Where a handover ramp started from, and when. Set on the tick a policy takes over, dropped
+    // once the target has arrived — see [`POLICY_SOFT_START`].
+    let mut soft_start: Option<([f64; duck_control::NUM_JOINTS], Instant)> = None;
     // Whether this enable has had its posture check — see `posture`. Once per enable, so a bus
     // hiccup that pauses the driving for a few ticks does not re-judge a robot mid-stride.
     let mut posture_checked = false;
@@ -4328,6 +4697,7 @@ async fn control_loop<T: RobotIo>(
                 standup = Some(StandUp::new(tick_start));
             }
         }
+        let started_driving = driving && !was_driving;
         if was_driving && !driving {
             stopped_driving_at = Some(tick_start);
             if !snapshot.enabled {
@@ -4369,7 +4739,11 @@ async fn control_loop<T: RobotIo>(
         // sags. The EMA is clamped to a plausible band so a bad reading cannot become a
         // wild scale.
         let scale_mult = if policy_cfg.voltage_adapt && battery_v > 0.0 {
-            policy_cfg.nominal_voltage / battery_v.clamp(6.0, 9.5)
+            policy_cfg.nominal_voltage
+                / battery_v.clamp(
+                    duck_control::model::VOLTAGE_ADAPT_MIN_V,
+                    duck_control::model::VOLTAGE_ADAPT_MAX_V,
+                )
         } else {
             1.0
         };
@@ -4467,6 +4841,35 @@ async fn control_loop<T: RobotIo>(
         };
         state.moving.store(moving, Ordering::Relaxed);
 
+        // Where this head's beak stops closing. The networks never command the mouth, so
+        // every mouth target below is either fully closed (this angle) or on its way open.
+        let mouth_closed = params
+            .policy
+            .mouth_closed_deg
+            .map_or(duck_control::model::MOUTH_CLOSED, f64::to_radians);
+
+        // The handover ramp: on the tick a policy takes over, walk the written target from where
+        // the joints actually are to what the policy asks for, instead of asking for it at once.
+        // Before the mouth, which is set further down and is not part of any policy.
+        if started_driving {
+            soft_start = sensors
+                .as_ref()
+                .map(|sensors| (sensors.positions, tick_start));
+        } else if !driving {
+            soft_start = None;
+        }
+        if let Some((from, started)) = soft_start {
+            let alpha = (tick_start.saturating_duration_since(started).as_secs_f64()
+                / soft_start_duration(params.policy.soft_start_ms, params.period()).as_secs_f64())
+            .clamp(0.0, 1.0);
+            for (target, from) in targets.iter_mut().zip(from.iter()) {
+                *target = from + (*target - from) * alpha;
+            }
+            if alpha >= 1.0 {
+                soft_start = None;
+            }
+        }
+
         // The theremin: a hand's distance in front of the beak, turned into a note and a
         // mouth opening. Before the mouth is written, because while an instrument is up it
         // *is* what the mouth is doing — the intent from a client is not competing with it.
@@ -4522,7 +4925,7 @@ async fn control_loop<T: RobotIo>(
                     theremin_mouth = Some(note.mouth);
                     if snapshot.enabled && bringup == Bringup::Ready && !policy_mouth {
                         targets[duck_control::model::MOUTH_INDEX] =
-                            duck_control::model::mouth_target(note.mouth);
+                            duck_control::model::mouth_target_with(note.mouth, mouth_closed);
                     }
                     theremin_state = Some(block);
                 }
@@ -4622,7 +5025,7 @@ async fn control_loop<T: RobotIo>(
                 }
                 if snapshot.enabled && bringup == Bringup::Ready && !policy_mouth {
                     targets[duck_control::model::MOUTH_INDEX] =
-                        duck_control::model::mouth_target(chorale_mouth);
+                        duck_control::model::mouth_target_with(chorale_mouth, mouth_closed);
                 }
                 chorale_state = Some(proto::ChoraleState {
                     listening: true,
@@ -4651,7 +5054,8 @@ async fn control_loop<T: RobotIo>(
         // network observes the mouth it is getting, and one that owns it, the mouth to make.
         let open = snapshot.mouth.max(idle.mouth);
         if driving && theremin_state.is_none() && chorale_state.is_none() && !policy_mouth {
-            targets[duck_control::model::MOUTH_INDEX] = duck_control::model::mouth_target(open);
+            targets[duck_control::model::MOUTH_INDEX] =
+                duck_control::model::mouth_target_with(open, mouth_closed);
         }
         mouth_command = duck_control::model::mouth_command(mouth_wanted(
             theremin_mouth,
@@ -9995,6 +10399,36 @@ mod tests {
         assert!(!reason.contains("no robot"), "{reason}");
     }
 
+    /// **A working IMU must not be reported as "not ready" just because the servo bus is down.**
+    ///
+    /// `robot.health` is answered on the IPC side, and its IMU numbers used to come only from the
+    /// copy the control loop publishes once a second. The loop does not exist until every servo
+    /// answers, so on a bench with the servos unplugged — the state someone runs `robotctl health`
+    /// in — a chip that was fusing perfectly was reported as `not ready`, and the person went
+    /// looking for a wiring fault that was not there.
+    #[test]
+    fn health_prefers_the_imu_sources_own_view_over_the_loops_copy() {
+        let s = state();
+        // The loop has not ticked, so the mirrors it would have written are still false.
+        assert!(!s.health().imu.expect("always attached").ready);
+
+        s.body_imu
+            .store(Some(Arc::new(body_imu::BodyImuHealth::stub(true, 3, 0))));
+        let health = s.health().imu.expect("always attached");
+        assert!(health.ready, "the reader thread says it is fusing");
+        assert_eq!(health.stale_blocks, 3);
+        assert_eq!(health.consecutive_stale_blocks, 0);
+
+        // And they do not disagree the other way either: a source that has stopped must not be
+        // papered over by a stale `true` in the loop's mirror.
+        s.imu_ready.store(true, Ordering::Relaxed);
+        s.body_imu
+            .store(Some(Arc::new(body_imu::BodyImuHealth::stub(false, 9, 9))));
+        let health = s.health().imu.expect("always attached");
+        assert!(!health.ready);
+        assert_eq!(health.consecutive_stale_blocks, 9);
+    }
+
     /// **The regression.** A bus that cannot be *opened* — or whose register check fails,
     /// which is what an unpowered board does — used to fall off the end of the control
     /// thread. No loop was created and nothing had been recorded, so health fell back to
@@ -10014,8 +10448,11 @@ mod tests {
             port: "/dev/definitely-not-a-bus".into(),
             ..Default::default()
         };
-        let handle =
-            tokio::spawn(async move { open_bus_waiting(&nowhere, &waiter_state).await.is_none() });
+        let handle = tokio::spawn(async move {
+            open_bus_waiting(&nowhere, &waiter_state, None)
+                .await
+                .is_none()
+        });
 
         // Bounded, so a regression fails rather than hanging CI.
         for _ in 0..10_000 {

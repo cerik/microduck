@@ -1,4 +1,4 @@
-//! The machine-readable index of every key in `robotd.toml` — what an editor needs to know.
+﻿//! The machine-readable index of every key in `robotd.toml` — what an editor needs to know.
 //!
 //! [`Params`] and its `Default` impls are the truth about *values*; what they cannot carry at
 //! runtime is the part a human-facing editor needs — a one-line description, what kind of value
@@ -41,6 +41,13 @@ pub enum Kind {
     OptionalPath,
     /// A list of whole numbers, edited as comma-separated text ("4, 5, 9").
     IntegerList,
+    /// A rotation, scalar-first `[w, x, y, z]`, edited as comma-separated text
+    /// ("1.0, 0.0, 0.0, 0.0").
+    ///
+    /// Its own kind rather than a list of floats because the length is the meaning: a
+    /// three-number "quaternion" is not one, and the probe below has to write a value the
+    /// field will actually accept.
+    Quaternion,
     /// A **repeating table** — `[[policy.skill]]` — rather than a single value.
     ///
     /// Listed here and not editable in place. Not an oversight and not laziness: every other
@@ -107,7 +114,12 @@ pub const REGISTRY: &[Entry] = &[
         "Which electronic board this robot is built on — set when it is provisioned",
     ),
     // ── [bus] ────────────────────────────────────────────────────────────────
-    entry("bus.port", Kind::Text, "Dynamixel serial port device"),
+    entry(
+        "bus.protocol",
+        Kind::Choice(crate::BUS_PROTOCOL_LABELS),
+        "Which protocol the servos speak: Dynamixel XL330 or Feetech STS",
+    ),
+    entry("bus.port", Kind::Text, "Serial port the servos are on"),
     // Not a feature switch, though it is a `Bool`: the front page is "what does this robot
     // do", and this is "what does this robot's firmware understand". It belongs beside the
     // serial port, with the other thing you set once per board and then forget.
@@ -155,6 +167,66 @@ pub const REGISTRY: &[Entry] = &[
         "bus.impact_guard_pwm_fast",
         Kind::Integer,
         "Impact guard: PWM limit at speed, % of PWM Limit",
+    ),
+    entry(
+        "bus.feetech.directions",
+        Kind::IntegerList,
+        "Per-joint sign for Feetech servos — −1 for every joint on an HD-1910 build",
+    ),
+    entry(
+        "bus.feetech.p_scale",
+        Kind::Float,
+        "Scales a policy gain into Feetech's 0–254 P register",
+    ),
+    entry(
+        "bus.feetech.current_ma_per_unit",
+        Kind::Float,
+        "Milliamps per Feetech present-current count",
+    ),
+    entry(
+        "bus.feetech.reboot_settle_ms",
+        Kind::Integer,
+        "How long to wait after a Feetech 0x08 reboot",
+    ),
+    entry(
+        "bus.feetech.baud_rate",
+        Kind::Integer,
+        "Feetech bus speed in bit/s — 1000000, the factory rate every HD-1910 ships at",
+    ),
+    entry(
+        "bus.imu.source",
+        Kind::Choice(crate::IMU_SOURCE_LABELS),
+        "Where the body IMU is: on the servo bus (ID 200), on I2C, or absent",
+    ),
+    entry(
+        "bus.imu.device_id",
+        Kind::Integer,
+        "Device ID the bus IMU answers at — 200 on every board seen so far",
+    ),
+    entry(
+        "bus.imu.gyro_lsb_per_dps",
+        Kind::Float,
+        "Gyro counts per °/s in the block — 57.1429 official, 16.4 for DK_IMU2TTL",
+    ),
+    entry(
+        "bus.imu.mount",
+        Kind::Quaternion,
+        "IMU sensor→trunk mounting rotation, scalar-first [w, x, y, z]",
+    ),
+    entry(
+        "bus.lsm6dsv16x.bus",
+        Kind::Text,
+        "I2C adapter the body LSM6DSV16X is on — a udev symlink is the stable name",
+    ),
+    entry(
+        "bus.lsm6dsv16x.address",
+        Kind::Integer,
+        "LSM6DSV16X 7-bit I2C address (0x6a or 0x6b)",
+    ),
+    entry(
+        "bus.lsm6dsv16x.mount",
+        Kind::Quaternion,
+        "Sensor→trunk mounting rotation, scalar-first [w, x, y, z]",
     ),
     // ── [control] ────────────────────────────────────────────────────────────
     entry("control.hz", Kind::Integer, "Control loop rate"),
@@ -268,6 +340,16 @@ pub const REGISTRY: &[Entry] = &[
         "policy.legs_lowpass",
         Kind::OptionalFloat,
         "Low-pass on leg targets; walking default 0.7",
+    ),
+    entry(
+        "policy.mouth_closed_deg",
+        Kind::OptionalFloat,
+        "Beak closed stop, degrees; unset keeps the prototype's -5",
+    ),
+    entry(
+        "policy.soft_start_ms",
+        Kind::OptionalFloat,
+        "Driving handover ramp, milliseconds; unset keeps 400",
     ),
     entry(
         "policy.ground_pick_period",
@@ -1714,6 +1796,7 @@ mod tests {
                     format!("[{section}]\n{key} = \"probe\"\n")
                 }
                 Kind::IntegerList => format!("[{section}]\n{key} = [1, 2]\n"),
+                Kind::Quaternion => format!("[{section}]\n{key} = [1.0, 0.0, 0.0, 0.0]\n"),
                 // A repeating table's probe is one empty entry — enough to prove the key parses
                 // as a table array, which is the thing being asserted.
                 Kind::Table => {

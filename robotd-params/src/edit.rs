@@ -336,6 +336,8 @@ impl Model {
             "policy.action_scale" => float(policy.action_scale),
             "policy.head_lowpass" => policy.head_lowpass.and_then(float),
             "policy.legs_lowpass" => policy.legs_lowpass.and_then(float),
+            "policy.mouth_closed_deg" => policy.mouth_closed_deg.and_then(float),
+            "policy.soft_start_ms" => float(policy.soft_start_ms),
             "policy.ground_pick_period" => float(policy.ground_pick_period),
             "policy.ground_pick_action_scale" => float(policy.ground_pick_action_scale),
             "policy.accel_vx" | "policy.accel_vy" | "policy.accel_vyaw" => {
@@ -423,6 +425,23 @@ impl Model {
                 }
                 if array.is_empty() {
                     return Err("an empty list — give comma-separated numbers".to_owned());
+                }
+                array.into()
+            }
+            Kind::Quaternion => {
+                let mut array = toml_edit::Array::new();
+                for word in input.split(',') {
+                    let word = word.trim();
+                    let number: f64 = word
+                        .parse()
+                        .map_err(|_| format!("{word:?} is not a number"))?;
+                    array.push(number);
+                }
+                if array.len() != 4 {
+                    return Err(format!(
+                        "a quaternion is four numbers w,x,y,z — got {}",
+                        array.len()
+                    ));
                 }
                 array.into()
             }

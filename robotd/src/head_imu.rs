@@ -61,16 +61,16 @@ const ADDRESSES: &[u16] = &[0x6a, 0x6b];
 const FUNC_CFG_ACCESS: u8 = 0x01;
 const FIFO_CTRL3: u8 = 0x09;
 const FIFO_CTRL4: u8 = 0x0a;
-const WHO_AM_I: u8 = 0x0f;
+pub(crate) const WHO_AM_I: u8 = 0x0f;
 const CTRL1: u8 = 0x10;
 const CTRL2: u8 = 0x11;
 const CTRL3: u8 = 0x12;
 const CTRL6: u8 = 0x15;
 const CTRL8: u8 = 0x17;
 const CTRL9: u8 = 0x18;
-const FIFO_STATUS1: u8 = 0x1b;
+pub(crate) const FIFO_STATUS1: u8 = 0x1b;
 const OUT_TEMP_L: u8 = 0x20;
-const FIFO_DATA_OUT_TAG: u8 = 0x78;
+pub(crate) const FIFO_DATA_OUT_TAG: u8 = 0x78;
 // Embedded-functions bank, visible while FUNC_CFG_ACCESS bit 7 is set.
 const EMB_FUNC_EN_A: u8 = 0x04;
 const EMB_FUNC_FIFO_EN_A: u8 = 0x44;
@@ -81,7 +81,7 @@ const SFLP_ODR_MASK: u8 = 0b0011_1000;
 const SFLP_ODR_60HZ: u8 = 0b010 << 3;
 const SFLP_GAME_BIT: u8 = 1 << 1;
 
-const WHO_AM_I_VALUE: u8 = 0x70;
+pub(crate) const WHO_AM_I_VALUE: u8 = 0x70;
 const CTRL3_BOOT: u8 = 1 << 7;
 const CTRL3_SW_RESET: u8 = 1 << 0;
 
@@ -103,7 +103,7 @@ const CONFIG: &[(u8, u8)] = &[
 const TAG_GYRO: u8 = 0x01;
 const TAG_ACCEL: u8 = 0x02;
 const TAG_SFLP_GAME: u8 = 0x13;
-const RECORD: usize = 7;
+pub(crate) const RECORD: usize = 7;
 
 const GYRO_RAD_PER_LSB: f32 = 0.0175 * std::f32::consts::PI / 180.0;
 const ACCEL_MS2_PER_LSB: f32 = 0.000122 * 9.806_65;
@@ -166,6 +166,18 @@ pub struct Sample {
 /// first record after a reset, or a burst that starts mid-triple) is paired with whatever the
 /// previous burst left in `last` — which is why `last` outlives one call.
 pub fn decode(burst: &[u8], last: &mut ([f32; 3], [f32; 3])) -> Vec<Sample> {
+    decode_raw(burst, last)
+        .into_iter()
+        .map(|s| to_head(s.gyro, s.accel, s.quat))
+        .collect()
+}
+
+/// The same burst decoded into the **sensor's own axes**, for a caller that has its own mount.
+///
+/// The body's IMU is the same chip on other hardware, so the record parsing and the half-
+/// precision conversion must be shared; only the frame rotation differs, and that is the
+/// caller's. Everything else is [`decode`]'s.
+pub fn decode_raw(burst: &[u8], last: &mut ([f32; 3], [f32; 3])) -> Vec<Sample> {
     let mut out = Vec::new();
     // A trailing partial record (a burst cut short) is dropped with the remainder.
     let (records, _) = burst.as_chunks::<RECORD>();
@@ -185,7 +197,11 @@ pub fn decode(burst: &[u8], last: &mut ([f32; 3], [f32; 3])) -> Vec<Sample> {
                 });
                 // The chip sends x, y, z of a unit quaternion with w >= 0; w is what is left.
                 let w = (1.0 - x * x - y * y - z * z).max(0.0).sqrt();
-                out.push(to_head(last.0, last.1, [w, x, y, z]));
+                out.push(Sample {
+                    gyro: last.0,
+                    accel: last.1,
+                    quat: [w, x, y, z],
+                });
             }
             // Timestamps, temperature and the rest are not batched; skip anything else.
             _ => {}
@@ -260,6 +276,7 @@ impl HeadImuStatus {
 
 #[cfg(target_os = "linux")]
 pub use reader::run;
+pub(crate) use reader::{Chip, MAX_WORDS};
 
 /// Off Linux there is no I²C bus; the status says so, which every subscriber already handles.
 #[cfg(not(target_os = "linux"))]
@@ -285,17 +302,17 @@ mod reader {
     const I2C_SLAVE: libc::c_ulong = 0x0703;
     /// More than a wakeup ever queues (4 at 30 Hz), less than the FIFO's 512 words, so a backlog
     /// after a stall drains over a few wakeups rather than in one long transfer.
-    const MAX_WORDS: usize = 48;
+    pub(crate) const MAX_WORDS: usize = 48;
     const TEMP_EVERY: u64 = WAKE_HZ as u64;
     const RETRY_MIN: Duration = Duration::from_millis(500);
     const RETRY_MAX: Duration = Duration::from_secs(30);
 
-    struct Chip {
+    pub(crate) struct Chip {
         file: File,
     }
 
     impl Chip {
-        fn open(bus: &str, address: u16) -> std::io::Result<Self> {
+        pub(crate) fn open(bus: &str, address: u16) -> std::io::Result<Self> {
             let file = OpenOptions::new().read(true).write(true).open(bus)?;
             // SAFETY: I2C_SLAVE takes the address by value; the fd is owned and open.
             if unsafe { libc::ioctl(file.as_raw_fd(), I2C_SLAVE, libc::c_ulong::from(address)) } < 0
@@ -305,17 +322,17 @@ mod reader {
             Ok(Self { file })
         }
 
-        fn write(&mut self, reg: u8, value: u8) -> std::io::Result<()> {
+        pub(crate) fn write(&mut self, reg: u8, value: u8) -> std::io::Result<()> {
             self.file.write_all(&[reg, value])
         }
 
         /// Set the register pointer, then read `buf.len()` bytes from it (IF_INC advances it).
-        fn read(&mut self, reg: u8, buf: &mut [u8]) -> std::io::Result<()> {
+        pub(crate) fn read(&mut self, reg: u8, buf: &mut [u8]) -> std::io::Result<()> {
             self.file.write_all(&[reg])?;
             self.file.read_exact(buf)
         }
 
-        fn read1(&mut self, reg: u8) -> std::io::Result<u8> {
+        pub(crate) fn read1(&mut self, reg: u8) -> std::io::Result<u8> {
             let mut b = [0u8];
             self.read(reg, &mut b)?;
             Ok(b[0])
@@ -327,7 +344,7 @@ mod reader {
         }
 
         /// `imu_to_dxl`'s bring-up: reset, reload the trimming, configure, read back, start SFLP.
-        fn bring_up(&mut self) -> std::io::Result<()> {
+        pub(crate) fn bring_up(&mut self) -> std::io::Result<()> {
             self.write(CTRL3, CTRL3_SW_RESET)?;
             for _ in 0..20 {
                 std::thread::sleep(Duration::from_millis(1));
@@ -528,6 +545,28 @@ mod tests {
             "a level head reads near-identity, got {tilt}° ({:?})",
             s.quat
         );
+    }
+
+    /// `decode_raw` is the same parse without the head's rotation, which is what the body's
+    /// IMU needs: same chip, different mount. The two must agree exactly, or a sample would
+    /// mean one thing in the head frame and another in the trunk's.
+    #[test]
+    fn decode_raw_is_decode_without_the_mount() {
+        let mut burst = Vec::new();
+        burst.extend(record(TAG_GYRO, [0xf1, 0x06, 0xb8, 0x0b, 0x1f, 0xee]));
+        burst.extend(record(TAG_ACCEL, [0xf7, 0xff, 0x14, 0x14, 0x05, 0xff]));
+        burst.extend(record(TAG_SFLP_GAME, [0xc9, 0x39, 0x7b, 0x18, 0x8a, 0x16]));
+
+        let mut last = ([0.0; 3], [0.0; 3]);
+        let raw = decode_raw(&burst, &mut last);
+        assert_eq!(raw.len(), 1);
+        // Sensor x is the first gyro axis: 1777 LSB * 17.5 mdps = 0.543 rad/s, in slot 0.
+        assert!((raw[0].gyro[0] - 0.5428).abs() < 1e-3, "{:?}", raw[0].gyro);
+
+        let mut last = ([0.0; 3], [0.0; 3]);
+        let head = decode(&burst, &mut last);
+        let expected = to_head(raw[0].gyro, raw[0].accel, raw[0].quat);
+        assert_eq!(head[0], expected);
     }
 
     /// A burst that starts with a quaternion pairs it with the previous burst's gyro and accel.

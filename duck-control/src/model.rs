@@ -587,8 +587,14 @@ mod tests {
         // Halfway is halfway between *this* head's stops, not the prototype's.
         assert!((mouth_target_with(0.5, closed) - MOUTH_OPEN / 2.0).abs() < 1e-12);
         // Clamping still holds against a caller's bad fraction.
-        assert_eq!(mouth_target_with(-3.0, closed), mouth_target_with(0.0, closed));
-        assert_eq!(mouth_target_with(f64::NAN, closed), mouth_target_with(0.0, closed));
+        assert_eq!(
+            mouth_target_with(-3.0, closed),
+            mouth_target_with(0.0, closed)
+        );
+        assert_eq!(
+            mouth_target_with(f64::NAN, closed),
+            mouth_target_with(0.0, closed)
+        );
     }
 
     /// The legs are mirrored: the roll/pitch/ankle pairs are equal and opposite. A sign

@@ -125,6 +125,10 @@ impl Board {
     /// on the image, `radxa,zero3` on Armbian), our device tree for the beta
     /// (`pollen,microduck-beta`, and `pollen,microduck-face-board-v1` ahead of it on the V1.0
     /// face board), and Seeed's factory image for the same board (`seeed,microduck`).
+    ///
+    /// **A `compatible` that names none of these is `None`**, not a guess: detection only answers
+    /// for boards whose strings it actually knows, and the declaration in `robotd.toml` is what
+    /// decides for anything else.
     pub fn detect(compatible: &[u8]) -> Option<Board> {
         compatible
             .split(|&b| b == 0)
@@ -317,6 +321,9 @@ mod tests {
             ),
             (b"rockchip,rk3566\0", None),
             (b"", None),
+            // A board this build does not know is `None`: the declaration decides, not a guess
+            // from an SoC string that several boards share.
+            (b"vendor,some-other-board\0arm,some-soc\0", None),
         ];
         for (compatible, board) in cases {
             assert_eq!(Board::detect(compatible), *board, "{compatible:?}");

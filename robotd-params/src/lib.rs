@@ -1,4 +1,4 @@
-//! `robotd`'s startup parameters: the schema, the defaults, and the validation.
+﻿//! `robotd`'s startup parameters: the schema, the defaults, and the validation.
 //!
 //! A file rather than a wall of CLI flags — the prototype grew 142 of them and most were
 //! variants, dead skills and dead sensors, all of which are gone. **Read once at startup,
@@ -2325,6 +2325,23 @@ pub struct PolicyParams {
     /// start. `robotd` does not read it; `updaterd` does, before every fetch
     /// ([`Self::community_allowed`]). `docs/design/policy-channel-design.md` §9.2.
     pub allow_community: bool,
+    /// Where this head's beak stops closing, degrees in the joint's own frame. Unset keeps the
+    /// prototype's −5°.
+    ///
+    /// The alpha networks never command the mouth, so this and the open end are the whole of
+    /// its travel. It belongs in the file because it is a property of the head as built: a beak
+    /// that bottoms out at 0° and is commanded to −5° sits in its stop at several hundred
+    /// milliamps with nothing moving, which is heat and no function.
+    pub mouth_closed_deg: Option<f64>,
+    /// Milliseconds a driving handover takes to reach the network's own targets, ramping from
+    /// wherever the joints were when it started driving. Unset keeps [`DEFAULT_SOFT_START_MS`].
+    ///
+    /// The handover is a step, not a gait: at rest the network's answer can be a good few degrees
+    /// away from the pose it is handed, and that step is what trips a bench supply's protection.
+    /// It belongs in the file because how big the step is depends on the build — the trained
+    /// scale, the CoM the model believes in, and how much of the load the legs are carrying at the
+    /// moment of handover.
+    pub soft_start_ms: Option<f64>,
 }
 
 /// The literal that disables an optional policy slot, per the prototype's `--x-policy None`.
@@ -2766,6 +2783,14 @@ pub const DEFAULT_SITSTAND_RISE_S: f64 = 1.0;
 /// sit↔stand is trained on (`POSTURE_RAMP_S`).
 pub const DEFAULT_SITSTAND_RAMP_S: f64 = 2.0;
 
+/// How long a driving handover ramps to the network's own targets, when the file does not say.
+///
+/// 400 ms is enough when the action scale is small, where the network's answer sits within a
+/// couple of degrees of the pose it is handed. At the trained scale it does not: the handover
+/// step is what drew 9.7 A on a 7.2 V bench supply at `action_scale = 0.5`, so a robot brought up
+/// to full scale should lengthen this rather than the supply's protection.
+pub const DEFAULT_SOFT_START_MS: f64 = 400.0;
+
 /// Read the installed set's manifest, if it has one.
 pub fn set_manifest() -> Option<SetManifest> {
     let text = std::fs::read_to_string(PathBuf::from(POLICY_DIR).join("manifest.json")).ok()?;
@@ -2970,6 +2995,10 @@ pub struct ResolvedPolicy {
     pub skills: Vec<SkillDef>,
     pub voltage_adapt: bool,
     pub nominal_voltage: f64,
+    /// Where this head's beak stops closing, degrees; `None` keeps the prototype's −5°.
+    pub mouth_closed_deg: Option<f64>,
+    /// How long a driving handover ramps, in milliseconds.
+    pub soft_start_ms: f64,
 }
 
 impl ResolvedPolicy {
@@ -3216,6 +3245,8 @@ impl PolicyParams {
             skills,
             voltage_adapt: self.voltage_adapt,
             nominal_voltage: self.nominal_voltage,
+            mouth_closed_deg: self.mouth_closed_deg,
+            soft_start_ms: self.soft_start_ms.unwrap_or(DEFAULT_SOFT_START_MS),
         }
     }
 }
@@ -3324,6 +3355,8 @@ impl Default for PolicyParams {
             voltage_adapt: true,
             nominal_voltage: 7.4,
             allow_community: false,
+            mouth_closed_deg: None,
+            soft_start_ms: None,
         }
     }
 }
@@ -3354,11 +3387,178 @@ impl Default for SafetyParams {
     }
 }
 
+/// Which wire protocol the servos speak.
+///
+/// Two, because two robots exist: the Radxa build's XL330 on Dynamixel 2.0, and an HD-1910
+/// build on Feetech's SCS/STS v1. Everything above `duck_control::io::RobotIo` is
+/// protocol-agnostic, so this value is the whole of what selects a backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BusProtocol {
+    /// Dynamixel Protocol 2.0, XL330-M288-T.
+    #[default]
+    DynamixelXl330,
+    /// Feetech SCS/STS protocol v1, HD-1910-C001 and its relatives.
+    FeetechSts,
+}
+
+/// The strings the file uses, for `robotctl configure`.
+pub const BUS_PROTOCOL_LABELS: &[&str] = &["dynamixel-xl330", "feetech-sts"];
+
+/// `[bus.feetech]` — what the Feetech backend needs that its protocol does not tell it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Feetech {
+    /// Sign applied to each joint's position and velocity, in `JOINT_IDS` order.
+    ///
+    /// HD-1910 counts the opposite way from the XL330 on all fifteen joints of a stock build
+    /// (measured 2026-09-20), so this is `-1` everywhere by default. It is a list rather than a
+    /// constant because a replacement servo, a different horn spline or a rebuilt leg can be the
+    /// other way round, and the control loop must not have to know.
+    pub directions: Vec<i8>,
+    /// Scales a policy gain (`kP`, nominally 200) into Feetech's 0–254 P register. Feetech's P
+    /// is not the XL330's kP in disguise; calibrate this on the bench with a step response.
+    pub p_scale: f64,
+    /// Milliamps per `present_current` count. STS reports 6.5 mA units; a custom model may not.
+    pub current_ma_per_unit: f64,
+    /// How long to leave a servo alone after a 0x08 reboot. Feetech takes about 800 ms and
+    /// sends no status packet, so a shorter wait reads a booting servo as a broken one.
+    pub reboot_settle_ms: u64,
+    /// Bus speed in bit/s, and the speed every servo must be at — the startup check rewrites
+    /// the servos to match it.
+    ///
+    /// 1 Mbps, Feetech's factory rate: every HD-1910 ships at it, the bus IMU's firmware is
+    /// fixed at it, and the Radxa Zero 3W's UART makes it exactly. A replacement servo therefore
+    /// answers as soon as it is plugged in, with no rate change first.
+    pub baud_rate: u32,
+}
+
+impl Default for Feetech {
+    fn default() -> Self {
+        Self {
+            directions: vec![-1; duck_ipc_proto::JOINT_IDS.len()],
+            p_scale: 0.5,
+            current_ma_per_unit: 6.5,
+            reboot_settle_ms: 1000,
+            baud_rate: 1_000_000,
+        }
+    }
+}
+
+impl Feetech {
+    /// The sign for one joint, defaulting to `-1` if the list is short — the direction of an
+    /// HD-1910 joint, and the only safe guess.
+    pub fn direction(&self, joint: usize) -> i8 {
+        self.directions.get(joint).copied().unwrap_or(-1)
+    }
+}
+
+/// Where the body IMU's orientation comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImuSourceKind {
+    /// An `imu_to_dxl` / `DK_IMU2TTL` board riding the servo bus as ID 200. One extra
+    /// `sync_read` per tick, no second thread, no I²C.
+    #[default]
+    Bus,
+    /// An LSM6DSV16X wired straight to an I²C adapter, served by `robotd`'s own thread.
+    /// `[bus.lsm6dsv16x]` says where.
+    I2c,
+    /// No body IMU at all. A robot in this state holds a pose and never starts a policy.
+    None,
+}
+
+/// The strings the file uses, for `robotctl configure`.
+pub const IMU_SOURCE_LABELS: &[&str] = &["bus", "i2c", "none"];
+
+/// `[bus.imu]` — the body IMU, and what its block means.
+///
+/// `source = "bus"` is the official shape: the board answers to the same instruction as a
+/// servo, at the same address, in a block of the same length, so it costs one more `sync_read`
+/// and nothing else. `source = "i2c"` is the fallback for a bare chip.
+///
+/// **`gyro_lsb_per_dps` is not boilerplate.** The official `imu_to_dxl` block carries an
+/// LSM6DSV16X's own counts at ±500 dps — 57.1429 per °/s. `DK_IMU2TTL` reports 16.4 per °/s:
+/// its firmware rescales the same chip (verified in the SDK binary, `raw × 287 / 1000`) to a
+/// legacy convention. Get this wrong by the factor between them and nothing fails — the policy
+/// simply runs on an angular velocity that is 3.5× too small or too large.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BusImu {
+    /// Which of the two boards, or none.
+    pub source: ImuSourceKind,
+    /// The device ID a bus IMU answers at. 200 on every build seen so far.
+    pub device_id: u8,
+    /// Counts per degree/second in the block. 57.1429 (`1 / 0.0175`) for the official board,
+    /// 16.4 for `DK_IMU2TTL`.
+    pub gyro_lsb_per_dps: f64,
+    /// Sensor→trunk mounting rotation, scalar-first `[w, x, y, z]`.
+    ///
+    /// `[√½, 0, √½, 0]` is the `zero3` default — a +90° rotation about Y, the mounting the
+    /// official board and the reference CAD both use. Nothing here is a guess that can be
+    /// left unchecked: wrong by 90° and the robot believes it is falling over while standing
+    /// perfectly still. Verify with three static poses (`robotctl monitor`: upright
+    /// `[0,0,-1]`, nose down `[+1,0,0]`, on its side `[0,±1,0]`).
+    pub mount: [f64; 4],
+}
+
+impl Default for BusImu {
+    fn default() -> Self {
+        Self {
+            source: ImuSourceKind::Bus,
+            device_id: 200,
+            // The official board's scale. `DK_IMU2TTL` must set 16.4 explicitly — the whole
+            // point of the field is that the two differ.
+            gyro_lsb_per_dps: 1.0 / 0.0175,
+            mount: [
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+                std::f64::consts::FRAC_1_SQRT_2,
+                0.0,
+            ],
+        }
+    }
+}
+
+/// `[bus.lsm6dsv16x]` — the body IMU on a Feetech robot.
+///
+/// The chip is on I²C, not on the servo bus, so this is a separate source with its own thread.
+/// `bus` is an adapter path (`/dev/i2c-0` for TWI0 on a Zero 3W); a udev symlink is the stable
+/// way to name it. It fuses orientation itself — there is no host-side filter, and no rate to
+/// set: the chip's SFLP block runs at 60 Hz and `robotd` drains it at 30 Hz.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Lsm6dsv16x {
+    /// i2c-dev adapter the sensor is on.
+    pub bus: String,
+    /// 7-bit address: `0x6a` with the module's SA0 low, `0x6b` with it high.
+    pub address: u16,
+    /// Sensor→trunk mounting rotation, scalar-first `[w, x, y, z]`.
+    ///
+    /// The chip's axes are not the trunk's, and which way the module ends up glued down is a
+    /// property of the build. Getting it wrong is not subtle in the way a sign error is: the
+    /// policy sees gravity pointing sideways and the robot believes it is falling over.
+    /// Identity means the module's axes are already the trunk's (`x` forward, `y` left, `z` up).
+    pub mount: [f64; 4],
+}
+
+impl Default for Lsm6dsv16x {
+    fn default() -> Self {
+        Self {
+            bus: "/dev/i2c-0".to_owned(),
+            address: 0x6a,
+            mount: [1.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Bus {
-    /// Serial port the servos and the IMU board share. The Radxa Zero 3W wires them to
-    /// `/dev/ttyS2`.
+    /// Which protocol the servos speak — see [`BusProtocol`].
+    pub protocol: BusProtocol,
+    /// Serial port the servos are on. `/dev/ttyS2` on the Radxa build, `/dev/ttyUSB0` (or a
+    /// udev symlink) with a USB half-duplex adapter on the bench.
     pub port: String,
     /// Read the bus with fast sync read (protocol 2.0 instruction 0x8A) rather than a plain
     /// sync read: the sixteen devices append their blocks to one status packet instead of
@@ -3410,6 +3610,13 @@ pub struct Bus {
     pub impact_guard_v_fast: u8,
     /// PWM Fast, % of PWM Limit, at `impact_guard_v_fast` and above.
     pub impact_guard_pwm_fast: u8,
+    /// `[bus.feetech]`, read only when `protocol = "feetech-sts"`.
+    pub feetech: Feetech,
+    /// `[bus.lsm6dsv16x]`, read only when the body IMU is an I²C chip
+    /// (`[bus.imu] source = "i2c"`).
+    pub lsm6dsv16x: Lsm6dsv16x,
+    /// `[bus.imu]` — where the body IMU is and what its block means.
+    pub imu: BusImu,
 }
 
 impl Bus {
@@ -3524,6 +3731,7 @@ pub const BOOT_DEADLINE_MAX_S: u32 = 300;
 impl Default for Bus {
     fn default() -> Self {
         Self {
+            protocol: BusProtocol::DynamixelXl330,
             port: "/dev/ttyS2".into(),
             fast_sync_read: true,
             impact_guard: false,
@@ -3534,6 +3742,9 @@ impl Default for Bus {
             impact_guard_i_hold_ma: 32767,
             impact_guard_v_fast: 7,
             impact_guard_pwm_fast: 40,
+            feetech: Feetech::default(),
+            lsm6dsv16x: Lsm6dsv16x::default(),
+            imu: BusImu::default(),
         }
     }
 }
@@ -5993,9 +6204,37 @@ mod tests {
         assert_eq!(media.bitrate_resolved(), 2_000_000);
     }
 
-    /// The shipped example must agree with the built-in defaults, or the file documents a
-    /// robot that does not exist — and an operator reading it would draw wrong conclusions
-    /// about what their board is actually doing.
+    /// The HD-1910 profile is what a Radxa Zero 3W with a Robot HAT and fifteen Feetech
+    /// servos runs, and every number in it was measured on the bench. It parses here so that a
+    /// typo is a test failure rather than a robot that opens the wrong backend at the wrong
+    /// speed; the values themselves are asserted because they are the ones the bring-up
+    /// records cite.
+    #[test]
+    fn the_hd1910_profile_parses_and_says_what_the_bench_measured() {
+        let profile = include_str!("../../deploy/profiles/radxa-hd1910.toml");
+        let p: Params =
+            toml::from_str(profile).expect("deploy/profiles/radxa-hd1910.toml must parse");
+
+        assert_eq!(p.bus.protocol, BusProtocol::FeetechSts);
+        assert_eq!(p.bus.feetech.baud_rate, 1_000_000);
+        assert_eq!(p.bus.imu.source, ImuSourceKind::Bus);
+        assert_eq!(p.bus.imu.device_id, 200);
+        assert!(
+            (p.bus.imu.gyro_lsb_per_dps - 16.4).abs() < 1e-9,
+            "DK_IMU2TTL reports 16.4 counts per deg/s, not the official 57.14"
+        );
+        assert_eq!(
+            p.policy.gain, 40,
+            "P 20 on the wire: Feetech's 0.5 scale against gain 40"
+        );
+        assert_eq!(p.policy.action_scale, Some(1.1));
+        assert_eq!(p.policy.mouth_closed_deg, Some(0.0));
+        assert_eq!(p.policy.soft_start_ms, Some(1500.0));
+        assert_eq!(p.safety.gain_limp, 3);
+        assert_eq!(p.safety.limp_fall_pose_gain, 10);
+    }
+
+
     #[test]
     fn the_shipped_example_matches_the_defaults() {
         let shipped = include_str!("../../deploy/robotd.toml");
@@ -6028,6 +6267,30 @@ mod tests {
             built_in.control.publish_velocity_and_load
         );
         assert_eq!(from_file.policy.resolved(), built_in.policy.resolved());
+        assert_eq!(from_file.bus.protocol, built_in.bus.protocol);
+        let feetech = |b: &Bus| {
+            (
+                b.feetech.directions.clone(),
+                b.feetech.p_scale,
+                b.feetech.current_ma_per_unit,
+                b.feetech.reboot_settle_ms,
+                b.feetech.baud_rate,
+            )
+        };
+        assert_eq!(feetech(&from_file.bus), feetech(&built_in.bus));
+        assert_eq!(from_file.bus.imu.source, built_in.bus.imu.source);
+        assert_eq!(from_file.bus.imu.device_id, built_in.bus.imu.device_id);
+        assert_eq!(
+            from_file.bus.imu.gyro_lsb_per_dps,
+            built_in.bus.imu.gyro_lsb_per_dps
+        );
+        assert_eq!(from_file.bus.imu.mount, built_in.bus.imu.mount);
+        assert_eq!(from_file.bus.lsm6dsv16x.bus, built_in.bus.lsm6dsv16x.bus);
+        assert_eq!(
+            from_file.bus.lsm6dsv16x.address,
+            built_in.bus.lsm6dsv16x.address
+        );
+        assert_eq!(from_file.bus.lsm6dsv16x.mount, built_in.bus.lsm6dsv16x.mount);
         assert_eq!(from_file.safety.limp_fall, built_in.safety.limp_fall);
         assert_eq!(from_file.pickup, built_in.pickup);
         assert_eq!(from_file.idle, built_in.idle);
