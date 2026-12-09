@@ -86,15 +86,25 @@ pub const REST_POSITION: [f64; NUM_JOINTS] = [
 pub const MOUTH_CLOSED: f64 = -5.0 * std::f64::consts::PI / 180.0;
 pub const MOUTH_OPEN: f64 = 30.0 * std::f64::consts::PI / 180.0;
 
-/// Joint angle for a mouth opening fraction. 0 is closed, 1 is fully open; anything outside
-/// is clamped rather than fed to a servo as an out-of-travel target.
-pub fn mouth_target(open: f64) -> f64 {
+/// Joint angle for a mouth opening fraction, with the closed end given by the caller.
+///
+/// 0 is closed, 1 is fully open; anything outside is clamped rather than fed to a servo as an
+/// out-of-travel target. The closed angle is a parameter because it is a property of the head
+/// as built: the prototype's −5° puts a beak that bottoms out at 0° into its stop, and a servo
+/// pressed into a stop holds several hundred milliamps for as long as it is there (measured on
+/// this build 2026-12-03: 736 mA at a 5° error, 6 mA once the target was reachable).
+pub fn mouth_target_with(open: f64, closed: f64) -> f64 {
     let open = if open.is_finite() {
         open.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    MOUTH_CLOSED + open * (MOUTH_OPEN - MOUTH_CLOSED)
+    closed + open * (MOUTH_OPEN - closed)
+}
+
+/// [`mouth_target_with`] at the prototype's closed angle.
+pub fn mouth_target(open: f64) -> f64 {
+    mouth_target_with(open, MOUTH_CLOSED)
 }
 
 /// The mouth command a policy of the mouth family observes (`obs[64]`): the mouth target — the
@@ -275,11 +285,24 @@ pub fn joint_index(name: &str) -> Option<usize> {
 // rail has to move these two constants with it.
 
 /// Off a full charge, under load. NP-F550, 2S Li-ion.
+///
+/// Open-circuit full is 8.4 V — also the HD-1910-C001 absolute maximum. Percent
+/// mapping uses the under-load full so a standing robot at ~8.2 V still reads
+/// near 100%.
 pub const BATTERY_FULL_V: f64 = 8.2;
 
 /// The sag floor: below this the robot starts struggling, well before the pack's own
 /// protection trips. Empty for our purposes, not empty for the cells'.
+///
+/// HD-1910-C001 can run down to 4 V on paper; a 2S pack must not. 6.6 V is the
+/// usable-under-load empty we share with training `vin_range` low end.
 pub const BATTERY_EMPTY_V: f64 = 6.6;
+
+/// Floor / ceiling for `voltage_adapt` (policy action scale × nominal/V).
+/// Ceiling is the HD-1910-C001 / 2S pack absolute max — clamping to 9.5 V used
+/// to invent headroom the rail cannot have and under-scale actions on a full pack.
+pub const VOLTAGE_ADAPT_MIN_V: f64 = 6.0;
+pub const VOLTAGE_ADAPT_MAX_V: f64 = 8.4;
 
 /// Fraction of a pack, 0–100, for a bus voltage.
 ///
@@ -480,6 +503,10 @@ mod tests {
     #[test]
     fn battery_percent_clamps_rather_than_extrapolating() {
         assert_eq!(battery_percent(9.5), 100.0);
+        assert_eq!(VOLTAGE_ADAPT_MAX_V, 8.4);
+        assert_eq!(VOLTAGE_ADAPT_MIN_V, 6.0);
+        assert!(VOLTAGE_ADAPT_MAX_V >= BATTERY_FULL_V);
+        assert!(VOLTAGE_ADAPT_MIN_V <= BATTERY_EMPTY_V);
         assert_eq!(battery_percent(5.0), 0.0);
     }
 
@@ -547,6 +574,21 @@ mod tests {
         // The training side's range: −0.0873 closed, +0.5236 (π/6) fully open.
         assert!((MOUTH_CLOSED + 0.0873).abs() < 1e-4);
         assert!((MOUTH_OPEN - std::f64::consts::FRAC_PI_6).abs() < 1e-12);
+    }
+
+    /// A head whose beak bottoms out somewhere other than −5°: every fraction is measured from
+    /// *its* closed stop, and 0 still means fully closed. Commanding the prototype's −5° at a
+    /// beak that stops at 0° leaves the servo pushing into its stop for nothing.
+    #[test]
+    fn mouth_target_honours_a_head_that_closes_elsewhere() {
+        let closed = 0.0f64;
+        assert_eq!(mouth_target_with(0.0, closed), 0.0);
+        assert!((mouth_target_with(1.0, closed) - MOUTH_OPEN).abs() < 1e-12);
+        // Halfway is halfway between *this* head's stops, not the prototype's.
+        assert!((mouth_target_with(0.5, closed) - MOUTH_OPEN / 2.0).abs() < 1e-12);
+        // Clamping still holds against a caller's bad fraction.
+        assert_eq!(mouth_target_with(-3.0, closed), mouth_target_with(0.0, closed));
+        assert_eq!(mouth_target_with(f64::NAN, closed), mouth_target_with(0.0, closed));
     }
 
     /// The legs are mirrored: the roll/pitch/ankle pairs are equal and opposite. A sign

@@ -44,8 +44,103 @@ impl Default for ImuData {
     }
 }
 
-/// ±500 dps at 17.5 mdps/LSB, in rad/s.
-const GYRO_RAD_PER_LSB: f64 = 0.0175 * std::f64::consts::PI / 180.0;
+/// The official board's gyro scale: an LSM6DSV16X at ±500 dps, 17.5 mdps/LSB, in rad/s.
+///
+/// A board that reports a different scale passes its own through
+/// [`SflpDecoder::with_gyro_scale`]; everything below the decoder then behaves the same.
+pub const GYRO_RAD_PER_LSB: f64 = 0.0175 * std::f64::consts::PI / 180.0;
+
+/// [`GYRO_RAD_PER_LSB`] in the form a config file spells it: counts per degree/second.
+pub const DEFAULT_LSB_PER_DPS: f64 = 1.0 / 0.0175;
+
+/// Turns a gyro sample plus an optional sensor→world quaternion into [`ImuData`].
+///
+/// Two callers reach this: the `imu_to_dxl` block above, and an LSM6DSV16X read straight off
+/// an I²C bus by `robotd`. They must agree on the frame conventions and on when an orientation
+/// counts as *measured*, so the state and the arithmetic live here once.
+///
+/// No filter runs here: the chip fuses. This only holds the last good quaternion, rejects
+/// single-sample spikes and puts the result in the trunk frame.
+#[derive(Debug, Clone, Copy)]
+pub struct OrientationFilter {
+    /// Sensor→trunk mounting rotation, scalar-first.
+    mount: [f64; 4],
+    /// Last quaternion the chip actually produced. Held across samples that arrive before
+    /// fusion has written a value — snapping to identity would report a robot as upright
+    /// when its orientation is simply unknown, which is the worst possible lie to tell
+    /// fall detection.
+    last_quat: [f64; 4],
+    /// Samples carrying a live quaternion. Gates [`OrientationFilter::ready`].
+    quat_samples: u32,
+    gyro_history: [[f64; 3]; 2],
+    gravity_history: [[f64; 3]; 2],
+}
+
+impl OrientationFilter {
+    /// No rotation: the sensor's axes are already the frame's. For an IMU whose mounting is
+    /// a property of the build rather than of the board, as `[bus.lsm6dsv16x] mount` is.
+    pub const IDENTITY: [f64; 4] = [1.0, 0.0, 0.0, 0.0];
+
+    pub fn new(mount: [f64; 4]) -> Self {
+        Self {
+            mount,
+            last_quat: [1.0, 0.0, 0.0, 0.0],
+            quat_samples: 0,
+            gyro_history: [[0.0; 3]; 2],
+            gravity_history: [[0.0, 0.0, -1.0]; 2],
+        }
+    }
+
+    /// Whether the chip has demonstrably produced fused output — 25 samples, a quarter
+    /// second at 100 Hz and half a second at 50.
+    ///
+    /// Until this is true the orientation is a default, not a measurement. Fall detection
+    /// must not run before it.
+    pub fn ready(&self) -> bool {
+        self.quat_samples >= 25
+    }
+
+    /// One sample: gyro in sensor axes, and the orientation sensor→world when there is one.
+    ///
+    /// `None` means "no fresh orientation" — fusion has not started, or sent something that
+    /// cannot be a unit quaternion. The last good value is held, and that is what the caller
+    /// reports, so a gap reads as stillness rather than as a suddenly upright robot.
+    pub fn update(&mut self, gyro_sensor: [f64; 3], quat_sensor: Option<[f64; 4]>) -> ImuData {
+        let gyro = rotate(self.mount, gyro_sensor);
+
+        if let Some(q) = quat_sensor {
+            let mount_inv = [
+                self.mount[0],
+                -self.mount[1],
+                -self.mount[2],
+                -self.mount[3],
+            ];
+            let q = mul(q, mount_inv);
+            let norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+            if norm > 0.5 {
+                self.last_quat = [q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm];
+                self.quat_samples = self.quat_samples.saturating_add(1);
+            }
+        }
+
+        // Normalise *before* the median, matching the runtime. Note the consequence: a
+        // component-wise median across three unit vectors is not itself unit-norm, so
+        // during a transient the policy sees a slightly short vector. Steady state is
+        // exact. Whether the training env expects strict unit norm is worth settling when
+        // slice 2 wires up observations — normalising after the median would guarantee it,
+        // but that is a behaviour change to a path that currently walks.
+        let gravity = normalise(rotate_inverse(self.last_quat, [0.0, 0.0, -1.0]));
+
+        let out = ImuData {
+            gyro: median3_each(&self.gyro_history, gyro),
+            gravity: median3_each(&self.gravity_history, gravity),
+            quat: self.last_quat,
+        };
+        self.gyro_history = [self.gyro_history[1], gyro];
+        self.gravity_history = [self.gravity_history[1], gravity];
+        out
+    }
+}
 
 /// Decodes the board's block into [`ImuData`].
 ///
@@ -53,17 +148,10 @@ const GYRO_RAD_PER_LSB: f64 = 0.0175 * std::f64::consts::PI / 180.0;
 /// no filter here. Keeping the state explicit means [`crate::io::FakeIo`] can drive the
 /// same decoder in tests.
 pub struct SflpDecoder {
-    /// Sensor→trunk mounting rotation, scalar-first.
-    mount: [f64; 4],
-    /// Last quaternion the board actually produced. Held across blocks that arrive before
-    /// SFLP has written its table — snapping to identity would report a robot as upright
-    /// when its orientation is simply unknown, which is the worst possible lie to tell
-    /// fall detection.
-    last_quat: [f64; 4],
-    /// Blocks carrying a live quaternion. Gates [`SflpDecoder::ready`].
-    quat_samples: u32,
-    gyro_history: [[f64; 3]; 2],
-    gravity_history: [[f64; 3]; 2],
+    filter: OrientationFilter,
+    /// Rad/s per block count. Not a constant because the wire is not always the official
+    /// ±500 dps block: `DK_IMU2TTL` rescales the same chip to 16.4 counts/(°/s) in firmware.
+    gyro_rad_per_lsb: f64,
 }
 
 impl Default for SflpDecoder {
@@ -86,32 +174,39 @@ impl SflpDecoder {
     /// (`x` forward, `y` left, `z` up). Read off a beta standing straight (2026-10-06): under
     /// [`Self::DEFAULT_MOUNT`] its trunk read `x` up, a 90° rotation about Y away from this.
     pub const BETA_MOUNT: [f64; 4] = [1.0, 0.0, 0.0, 0.0];
-
     pub fn new(mount: [f64; 4]) -> Self {
+        Self::with_gyro_scale(mount, DEFAULT_LSB_PER_DPS)
+    }
+
+    /// The same decoder for a board whose block carries a different gyro scale.
+    ///
+    /// `lsb_per_dps` is counts per degree/second: 57.14 for the official ±500 dps block,
+    /// 16.4 for the `DK_IMU2TTL` module (see `[bus.imu] gyro_lsb_per_dps`). A value that is
+    /// zero, negative or not finite falls back to the official one — a bad config must not
+    /// silently zero the angular velocity the policy runs on.
+    pub fn with_gyro_scale(mount: [f64; 4], lsb_per_dps: f64) -> Self {
+        let lsb_per_dps = if lsb_per_dps.is_finite() && lsb_per_dps > 0.0 {
+            lsb_per_dps
+        } else {
+            DEFAULT_LSB_PER_DPS
+        };
         Self {
-            mount,
-            last_quat: [1.0, 0.0, 0.0, 0.0],
-            quat_samples: 0,
-            gyro_history: [[0.0; 3]; 2],
-            gravity_history: [[0.0, 0.0, -1.0]; 2],
+            filter: OrientationFilter::new(mount),
+            gyro_rad_per_lsb: std::f64::consts::PI / (180.0 * lsb_per_dps),
         }
     }
 
-    /// Whether the chip has demonstrably produced fused output — roughly 0.25 s at 100 Hz.
-    ///
-    /// Until this is true the orientation is a default, not a measurement. Slice 2's fall
-    /// detection must not run before it.
     pub fn ready(&self) -> bool {
-        self.quat_samples >= 25
+        self.filter.ready()
     }
 
     pub fn decode(&mut self, raw: &[u8; IMU_BLOCK_LEN]) -> ImuData {
+        let scale = self.gyro_rad_per_lsb;
         let gyro_sensor = [
-            i16::from_le_bytes([raw[0], raw[1]]) as f64 * GYRO_RAD_PER_LSB,
-            i16::from_le_bytes([raw[2], raw[3]]) as f64 * GYRO_RAD_PER_LSB,
-            i16::from_le_bytes([raw[4], raw[5]]) as f64 * GYRO_RAD_PER_LSB,
+            i16::from_le_bytes([raw[0], raw[1]]) as f64 * scale,
+            i16::from_le_bytes([raw[2], raw[3]]) as f64 * scale,
+            i16::from_le_bytes([raw[4], raw[5]]) as f64 * scale,
         ];
-        let gyro = rotate(self.mount, gyro_sensor);
 
         // All-zero quaternion bytes mean SFLP has not written its table yet — the board
         // just powered up, or its init failed. Keep the last good value.
@@ -120,44 +215,21 @@ impl SflpDecoder {
             u16::from_le_bytes([raw[8], raw[9]]),
             u16::from_le_bytes([raw[10], raw[11]]),
         ];
-        if packed != [0, 0, 0] {
+        let quat = if packed == [0, 0, 0] {
+            None
+        } else {
             let (x, y, z) = (half(packed[0]), half(packed[1]), half(packed[2]));
             let norm_sq = x * x + y * y + z * z;
             // A quaternion the chip never produced would fail this; ≤ 1.02 allows for
             // half-precision rounding at full scale.
             if x.is_finite() && y.is_finite() && z.is_finite() && norm_sq <= 1.02 {
-                let w = (1.0 - norm_sq).max(0.0).sqrt();
-                let mount_inv = [
-                    self.mount[0],
-                    -self.mount[1],
-                    -self.mount[2],
-                    -self.mount[3],
-                ];
-                let q = mul([w, x, y, z], mount_inv);
-                let norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-                if norm > 0.5 {
-                    self.last_quat = [q[0] / norm, q[1] / norm, q[2] / norm, q[3] / norm];
-                    self.quat_samples = self.quat_samples.saturating_add(1);
-                }
+                Some([(1.0 - norm_sq).max(0.0).sqrt(), x, y, z])
+            } else {
+                None
             }
-        }
-
-        // Normalise *before* the median, matching the runtime. Note the consequence: a
-        // component-wise median across three unit vectors is not itself unit-norm, so
-        // during a transient the policy sees a slightly short vector. Steady state is
-        // exact. Whether the training env expects strict unit norm is worth settling when
-        // slice 2 wires up observations — normalising after the median would guarantee it,
-        // but that is a behaviour change to a path that currently walks.
-        let gravity = normalise(rotate_inverse(self.last_quat, [0.0, 0.0, -1.0]));
-
-        let out = ImuData {
-            gyro: median3_each(&self.gyro_history, gyro),
-            gravity: median3_each(&self.gravity_history, gravity),
-            quat: self.last_quat,
         };
-        self.gyro_history = [self.gyro_history[1], gyro];
-        self.gravity_history = [self.gravity_history[1], gravity];
-        out
+
+        self.filter.update(gyro_sensor, quat)
     }
 }
 
@@ -322,6 +394,24 @@ mod tests {
         }
     }
 
+    /// The filter is what an I²C source drives directly, with no block to parse. A gyro-only
+    /// sample must still answer — reporting `None` would make a chip whose fusion lags look
+    /// like a bus that stopped — and must not claim to be ready.
+    #[test]
+    fn gyro_only_samples_are_reported_but_never_ready() {
+        let mut f = OrientationFilter::new(OrientationFilter::IDENTITY);
+        // The median needs three samples before a value passes through unchanged.
+        f.update([0.5, 0.0, 0.0], None);
+        f.update([0.5, 0.0, 0.0], None);
+        for _ in 0..100 {
+            let out = f.update([0.5, 0.0, 0.0], None);
+            assert_eq!(out.quat, [1.0, 0.0, 0.0, 0.0], "no orientation to report");
+            assert_eq!(out.gravity, [0.0, 0.0, -1.0], "held, not invented");
+            assert!((out.gyro[0] - 0.5).abs() < 1e-12, "{:?}", out.gyro);
+        }
+        assert!(!f.ready(), "gyro alone is not a measured orientation");
+    }
+
     /// The transient case, pinned so the bound is known rather than assumed: switching
     /// orientation between ticks blends three vectors and shortens the result. If this
     /// ever gets far from 1.0 the policy is being fed something training never saw.
@@ -356,5 +446,49 @@ mod tests {
             (magnitude - expected).abs() < 1e-9,
             "expected |gyro| {expected}, got {magnitude}"
         );
+    }
+
+    /// A board that reports counts on another scale must decode to the same physical rate.
+    /// `DK_IMU2TTL` is the case that exists: it squeezes the same LSM6DSV16X into 16.4
+    /// counts/(°/s), so one count means 3.48× as much rotation as the official block's.
+    #[test]
+    fn gyro_scale_is_configurable() {
+        let mut official = SflpDecoder::with_gyro_scale(OrientationFilter::IDENTITY, DEFAULT_LSB_PER_DPS);
+        let mut coarse = SflpDecoder::with_gyro_scale(
+            OrientationFilter::IDENTITY,
+            16.4, // 61 mdps/LSB
+        );
+
+        // 10 dps is 571 counts on the official block and 164 on the coarse one.
+        let mut official_block = [0u8; IMU_BLOCK_LEN];
+        official_block[0..2].copy_from_slice(&571i16.to_le_bytes());
+        let mut coarse_block = [0u8; IMU_BLOCK_LEN];
+        coarse_block[0..2].copy_from_slice(&164i16.to_le_bytes());
+
+        let mut a = 0.0;
+        let mut b = 0.0;
+        for _ in 0..3 {
+            a = official.decode(&official_block).gyro[0];
+            b = coarse.decode(&coarse_block).gyro[0];
+        }
+        assert!((a - b).abs() < 1e-3, "official {a} vs coarse {b}");
+        let ten_dps_rad = 10.0 * std::f64::consts::PI / 180.0;
+        assert!((a - ten_dps_rad).abs() < 1e-3, "{a} != {ten_dps_rad}");
+    }
+
+    /// A nonsense scale must not be obeyed: zero would zero the gyro, which is worse than
+    /// being told the wrong scale.
+    #[test]
+    fn invalid_gyro_scale_falls_back_to_the_official_one() {
+        for bad in [0.0, -16.4, f64::NAN, f64::INFINITY] {
+            let mut d = SflpDecoder::with_gyro_scale(OrientationFilter::IDENTITY, bad);
+            let mut block = [0u8; IMU_BLOCK_LEN];
+            block[0..2].copy_from_slice(&571i16.to_le_bytes());
+            for _ in 0..3 {
+                d.decode(&block);
+            }
+            let out = d.decode(&block);
+            assert!(out.gyro[0].is_finite() && out.gyro[0] > 0.0, "{bad} → {out:?}");
+        }
     }
 }
