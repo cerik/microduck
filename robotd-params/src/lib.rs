@@ -1,4 +1,4 @@
-﻿//! `robotd`'s startup parameters: the schema, the defaults, and the validation.
+//! `robotd`'s startup parameters: the schema, the defaults, and the validation.
 //!
 //! A file rather than a wall of CLI flags — the prototype grew 142 of them and most were
 //! variants, dead skills and dead sensors, all of which are gone. **Read once at startup,
@@ -6234,7 +6234,6 @@ mod tests {
         assert_eq!(p.safety.limp_fall_pose_gain, 10);
     }
 
-
     #[test]
     fn the_shipped_example_matches_the_defaults() {
         let shipped = include_str!("../../deploy/robotd.toml");
@@ -6290,7 +6289,10 @@ mod tests {
             from_file.bus.lsm6dsv16x.address,
             built_in.bus.lsm6dsv16x.address
         );
-        assert_eq!(from_file.bus.lsm6dsv16x.mount, built_in.bus.lsm6dsv16x.mount);
+        assert_eq!(
+            from_file.bus.lsm6dsv16x.mount,
+            built_in.bus.lsm6dsv16x.mount
+        );
         assert_eq!(from_file.safety.limp_fall, built_in.safety.limp_fall);
         assert_eq!(from_file.pickup, built_in.pickup);
         assert_eq!(from_file.idle, built_in.idle);

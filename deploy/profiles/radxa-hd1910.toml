@@ -41,6 +41,12 @@
 #                     Verify with `robotctl monitor`: upright [0,0,-1], nose down [+1,0,0],
 #                     on its side [0,±1,0].
 #
+# One thing is *not* in this file because it is not in robotd.toml at all: the four head joints'
+# travel limits. They live in the servos' EEPROM, and without them a runaway policy winds the
+# head past a full turn and tears its wiring out (it did). Write and verify them with
+# `scripts/head-limits.py --apply`, which reboots each servo to prove the value survived —
+# a read-back is not proof, and two separate 2-byte writes to 9..12 revert at the next power-up.
+#
 # Nothing here is HD-1910-specific in the `duck-control` sense — the daemon knows one set of
 # joint conventions — so if the actuators are replaced with XL330s, the two `[bus]` lines are
 # what change.
