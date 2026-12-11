@@ -7,8 +7,10 @@
 #
 # What the app needs, and what this does for each:
 #
-#   video + control on 8443    `mediad` enabled, and its binary checked for a GStreamer runtime.
-#                              The app's WebRTC signalling, video and datachannel all live there.
+#   video + control on 8443    `mediad` enabled, its binary checked for a GStreamer runtime, and
+#                              listening on 0.0.0.0 -- it binds loopback by default, and the app
+#                              comes from the LAN. The WebRTC signalling, video and datachannel all
+#                              live on that port.
 #   `hello`                    `/etc/robot/updater.toml` plus `updaterd`. The app's first call is
 #                              `hello`; without updaterd it answers "Updater is not answering" and
 #                              the app can only warn about a version it cannot compare.
@@ -34,6 +36,7 @@ PENDING=/var/lib/robot/app-support.pending
 UNIT=/etc/systemd/system/robot-app-support.service
 DROPIN_DIR=/etc/systemd/system/btd.service.d
 DROPIN="${DROPIN_DIR}/10-require-pairing.conf"
+MEDIAD_DROPIN=/etc/systemd/system/mediad.service.d/10-lan-signalling.conf
 CONFIG_DIR=/etc/robot
 
 say()  { printf '\033[1m==>\033[0m %s\n' "$*"; }
@@ -130,6 +133,43 @@ enable_mediad() {
     fi
     systemctl enable --now mediad.service >/dev/null 2>&1 ||
         warn "could not enable mediad.service"
+    # **The app arrives from the LAN, and `mediad` listens on loopback unless told otherwise.**
+    # `--host` defaults to 127.0.0.1 for good reason (`mediad --help`: keep it loopback until an
+    # authenticated gateway exists), but a phone connecting to the robot's address is the whole of
+    # what this script is for, and 0.17.2 bound 0.0.0.0 without being asked — so an upgrade that
+    # did not do this read as "the app is broken": signalling 8443 refused from the phone while
+    # `curl 127.0.0.1:8443` on the board answered happily.
+    #
+    # The drop-in rather than an edit to the unit, for `enable_btd_paired`'s reason: every install
+    # rewrites /etc/systemd/system/mediad.service.
+    #
+    # The cost is that the console on 8080 and the signalling on 8443 have no authentication, so
+    # anyone on the same network can drive the robot. `mediad.service.d/10-lan-signalling.conf` is
+    # the whole of it: delete it and restart to go back to loopback.
+    if write_if_changed "$MEDIAD_DROPIN" <<'EOF'; then
+# Written by robot-app-support: the phone app reaches the signalling server over the LAN.
+#
+# Without this, mediad binds 127.0.0.1 and the app cannot open its 8443 WebSocket at all.
+# Same file as microduck_app/Common/deploy/mediad-lan-signalling.conf.
+[Service]
+ExecStart=
+ExecStart=/opt/robot/daemon/current/bin/mediad --host 0.0.0.0
+EOF
+        systemctl daemon-reload
+        say "mediad: LAN drop-in written"
+    fi
+    # The file being right does not mean the daemon has read it: `install.sh --app` over a robot
+    # whose mediad started before the drop-in existed would otherwise leave it on loopback, which
+    # looks exactly like the fault this fixes. Ask the socket, not the unit file.
+    if command -v ss >/dev/null 2>&1; then
+        ss -lnt 2>/dev/null | grep -q '0\.0\.0\.0:8443' || mediad_needs_restart=yes
+    else
+        mediad_needs_restart=yes
+    fi
+    if [ "${mediad_needs_restart:-no}" = yes ]; then
+        systemctl restart mediad.service >/dev/null 2>&1 ||
+            warn "could not restart mediad.service to pick up the LAN bind"
+    fi
     say "mediad: enabled (WebRTC 8443, video and control)"
 }
 
