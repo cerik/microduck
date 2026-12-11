@@ -515,9 +515,22 @@ if [ "$START" = yes ] && [ "$DRY" = no ]; then
     # Only a unit that is already running needs restarting. On a fresh board nothing is running,
     # and restarting what `enable --now` has just started stops and starts a daemon that was never
     # on the old code — visible in the journal as a start, a stop and a start three seconds apart.
+    #
+    # Read `$shipped`, not just `$units`. The opt-in list decides what this install *starts*; it
+    # must not decide what it leaves running on the previous release. `mediad` is the case that
+    # found this: installed without `--all-units` it stayed up on the old binary, and the console
+    # it served announced "this page speaks API v41 and the robot speaks v73" — a page and a set of
+    # daemons from two releases, which is what the restart above exists to prevent.
+    #
+    # Timers and units without `[Install]` stay out: something other than this install drives
+    # their lifecycle, and restarting `robot-boot-check.timer` sets its deadline to now, firing a
+    # rollback check into daemons that are still coming up.
     was_running=""
-    for unit in $units; do
+    for unit in $units $shipped; do
         [ -f "${UNIT_DIR}/${unit}" ] || continue
+        case "$unit" in *.timer) continue ;; esac
+        grep -q '^\[Install\]' "${UNIT_DIR}/${unit}" || continue
+        case " $was_running " in *" ${unit} "*) continue ;; esac
         if systemctl is-active --quiet "$unit"; then
             was_running="$was_running $unit"
         fi
