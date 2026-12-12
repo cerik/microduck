@@ -1246,4 +1246,55 @@ about the wrong address came back empty is a bug, not a policy. The fix is eithe
 up by the identity address btd already has, or to treat the notifier and the write channel as the
 ground truth and leave `Device1.Connected` out of it. Neither is done here.
 
+### 8.9 AP mode ("gateway mode"): feasible on this board, not implemented · **measured**
+
+Asked for because controlling the robot away from any known network currently means the phone runs
+a hotspot, which costs the owner data and battery. The alternative is the robot raising its own AP
+and the phone joining that, leaving the phone's cellular connection in place: the AP subnet carries
+only `10.42.0.0/24`, so nothing is tethered.
+
+Nothing in the tree implements this — `net.*` is `status/scan/connect/forget` and no daemon knows
+the word hotspot. A manual proof was run instead, on the beta robot, 2026-12-12:
+
+```ini
+# /etc/NetworkManager/system-connections/duck-ap.nmconnection
+[connection]  id=duck-ap, type=wifi, autoconnect=false
+[wifi]        mode=ap, ssid=duck-4feb-AP
+[wifi-security] key-mgmt=wpa-psk
+[ipv4]        method=shared, address1=10.42.0.1/24
+```
+
+| Check | Result |
+|---|---|
+| `iw phy0 info` interface modes | `managed, AP, AP/VLAN, monitor, mesh point, P2P-client, P2P-GO` — the aic8800 does AP |
+| `nmcli connection up duck-ap` | activated; `iw dev wlan0 info` → `ssid duck-4feb-AP, type AP, channel 6 (2437 MHz)` |
+| Address and listener | `10.42.0.1/24` on wlan0, `mediad` still on `0.0.0.0:8443` |
+| **BLE across the switch** | survived, and `duckctl scan` then reported `duck-4feb — 10.42.0.1`: `configd` re-advertised the new address |
+| Client join | a laptop joined and was leased `10.42.0.130` by NetworkManager's shared DHCP |
+| `10.42.0.1:8443` from the AP | answered (TCP connect succeeded) |
+| Back to station | `nmcli connection up HOME-HW` in four seconds, same address and listener |
+
+Three things this cost, none of them obvious beforehand:
+
+- **`dnsmasq-base` is a hard dependency of `ipv4.method=shared` on this image, and it was missing.**
+  Without it the activation fails with `IP configuration could not be reserved` while the profile
+  itself reads back correctly. Nothing names the missing package; the error is about addresses.
+- **BLE is not disturbed by the WiFi role change**, even though both live on the same AIC8800 — and
+  the advertised IPv4 follows to `10.42.0.1`, which is what makes the switch recoverable: the phone
+  can always find the robot over BLE to send it back.
+- **A client with a working internet connection will leave.** Windows dropped the AP for a known
+  network twice during the test, which is also why one `8443` probe timed out after the first
+  succeeded. A phone is expected to behave the same way, so "stay on this network even though it has
+  no internet" is a step the app has to teach, not something that happens by itself.
+
+To productize it, three layers and one protocol version: `net.mode` (or `net.ap`) plus a `mode` on
+`NetStatusResult` in `duck-ipc-proto`; the profile lifecycle, address reporting and an idle timeout
+in `configd`; the method gated in `btd`'s routing table alongside `net.connect`; and an app flow that
+hands over to the system WiFi list, because no ordinary app may join a network by itself.
+
+Two rules the measurements make non-negotiable. **The AP may not be open**: port 8443's legacy path
+carries no strong authentication, so everyone on that AP can drive the robot — the PSK should come
+from the app over BLE per session, not from a sticker. And **the mode must not be persisted**: a
+robot that boots into AP mode somewhere with no phone cannot be recovered except by a cable.
+
 
