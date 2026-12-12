@@ -806,6 +806,40 @@ choice made for a better reason.
 robot, so the link stays open and `--require-pairing` stays off and stays the default. The gate is
 unchanged: this closes before a robot goes to anyone.
 
+#### 2026-12-12: the agent was never asked, and three settings decided it · **measured**
+
+A face-board-v1 beta robot (BlueZ 5.82, daemon bundle 0.24.1) reproduced
+`Numeric comparison failed (0x0c)` against a HarmonyOS phone, and the agent code was not the fault.
+`btd` had been left on `--insecure-no-pairing` — the only mode in which that phone works at all —
+and in that mode it registers no agent and never sets `Pairable`. bluetoothd pushes the IO capability
+down from the **default agent only**, so with no agent the adapter stays on the kernel default
+`DisplayYesNo`: the pairing request carries MITM, SMP chooses numeric comparison over just-works,
+bluetoothd raises a `RequestConfirmation` that reaches nobody, and the 1 ms `NEGATIVE` reply is that
+absence rather than a refusal. The same pathology `configd`'s pad agent documents from the other side
+(`configd/src/bluez.rs`). Two board settings compounded it: `JustWorksRepairing` was still the
+commented-out default in `/etc/bluetooth/main.conf`, since `scripts/setup-board.sh`'s step for it had
+never run on that board, and the adapter held a bond for the phone that the phone no longer had.
+
+With `JustWorksRepairing = always`, the orphan bond removed, and `btd` on its default
+(`--require-pairing`), the same phone bonded **first try, one dialog**:
+
+```
+Error: Insufficient Encryption (0x0f)      ← the protected read that starts pairing
+SMP: Pairing Request / Pairing Response
+MGMT Event: User Confirmation   Confirm hint: 0x01
+MGMT Command: User Confirmation Reply      ← positive
+Encryption Change: Enabled with AES-CCM, size 16
+```
+
+`btd::agent: authorizing phone bond before PIN check` is the journal line that had never appeared.
+
+Two things follow. **Pairing works, so §5.2 stands as written**, and the reason it looked broken was
+a mode chosen for a different problem. And **`--require-pairing` and the §5.4 secure mode are not in
+conflict** — the candidate combination (just-works bond for the link, Noise for identity) runs on the
+shipped `btd` with no code change, which removes the rebuild that §5.4 was assumed to need. What it
+does need is a board provisioned with `JustWorksRepairing = always`; that is now a shipping question
+rather than a debugging one.
+
 ### 5.6 Open
 
 - **Bond revocation.** Nothing un-pairs a phone; `bluetoothctl untrust` is the manual escape. Needs
@@ -1157,3 +1191,59 @@ dates the moment the second address first appeared, since BlueZ names a director
 it has seen. Then `bluetoothctl show | head -3` before and after `robotctl pad pair` settles the pad
 hypothesis without a reboot. If the address turns out to come from a file, it can be pinned
 deliberately — which would also make it survive a reflash.
+
+### 8.7 Restarting bluetoothd under `btd` wedges the advertisement slot — **measured**
+
+After `systemctl restart bluetooth` with `btd` running, every later `btd` start failed with
+`Failed to register advertisement` in both the address-carrying and the plain form, while
+`bluetoothctl show` reported `ActiveInstances: 0x00` — the daemon was certain nothing was registered:
+
+```
+Bluetooth: hci0: Opcode 0x2036 failed: -16      ← MGMT_ADD_EXT_ADV_DATA, EBUSY
+```
+
+The advertisement data is still held by the controller, left there by a process that died without
+removing it, and the fresh bluetoothd has no handle with which to release it. Restarting `btd` again
+cannot help: the slot is beneath it. A controller power cycle does — `bluetoothctl power off`,
+`power on` — after which `ActiveInstances` reads 2 and the same binary is serving within a second.
+
+So on this board, restarting bluetoothd under `btd` is not a supported operation, and the recovery is
+a power cycle or a reboot rather than another service restart. Worth knowing because "restart `btd`"
+is the first thing anyone tries, and it fails here for a reason that has nothing to do with `btd`.
+
+### 8.8 A phone that kept its bond kills the session after half a minute — **measured**
+
+The symptom, on a HarmonyOS phone against a `btd` running `--insecure-no-pairing`: connect
+succeeds, `hello` is answered, and then the link dies 18–40 s later with the phone logging
+`state=0 reason=2`. From the client it looks like `getServices` returning 0 and then `2900099` on
+every later round, or a read that never answers.
+
+`watch_session_peer` is the cause. It polls `Device1.Connected` for the peer address every 500 ms
+and ends the session if it cannot see `true` for two seconds:
+
+```rust
+let connected = timeout(1s, async { adapter.device(address)?.is_connected().await }).await;
+if matches!(connected, Ok(Ok(true))) { missing_since = None; continue; }
+let since = missing_since.get_or_insert_with(Instant::now);
+if since.elapsed() >= Duration::from_secs(2) && ... { return; }
+```
+
+A phone that still holds its side of a bond connects with a **resolvable private address**, while
+BlueZ keys the device object by the identity address it resolved to. `adapter.device(rpa)` then
+looks up an address with no object behind it, so the poll never sees `true` and the session is
+dropped — and dropping the session makes BlueZ tear the link down, which is the `reason=2` the phone
+reports. The `hello` keepalive does not help: it keeps the *session* busy, not this check.
+
+Measured 2026-12-12: with an orphaned bond on the robot (`bluetoothctl devices Paired` showing the
+phone while the phone had none) the link died every time; after `bluetoothctl remove <phone>` the
+same phone held the session idle for 55 s and then authenticated (`authenticated default_pin=true`),
+and `net.scan` returned 15 networks.
+
+Two consequences beyond this board. **The robot-side bond has to be cleared whenever the phone
+forgets the robot** — `JustWorksRepairing = always` lets it pair again, but it does not fix this.
+And the poll itself is too trusting: a daemon that ends a live session because a property it asked
+about the wrong address came back empty is a bug, not a policy. The fix is either to look the device
+up by the identity address btd already has, or to treat the notifier and the write channel as the
+ground truth and leave `Device1.Connected` out of it. Neither is done here.
+
+
