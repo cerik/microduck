@@ -22,6 +22,18 @@ pub trait Net: Send + Sync {
     /// Join `ssid`, storing it so NM reconnects by itself next time.
     async fn connect(&self, ssid: &str, psk: Option<&str>) -> NetResult<proto::ConnectResult>;
     async fn forget(&self, ssid: &str) -> NetResult<proto::ForgetResult>;
+    /// Run the radio as our own access point, or hand it back to NetworkManager's autoconnect.
+    ///
+    /// `ssid` is the access point's name, which the caller derives from the robot's own name; it is
+    /// ignored when going back to [`proto::NetMode::Station`]. The mode is deliberately **not**
+    /// persisted by any backend: a robot that booted into an access point somewhere with no phone
+    /// in range could only be recovered with a cable.
+    async fn set_mode(
+        &self,
+        mode: proto::NetMode,
+        ssid: &str,
+        psk: Option<&str>,
+    ) -> NetResult<proto::NetModeResult>;
 }
 
 /// The `net.connect` in flight, as `net.status` reports it (`NetStatusResult::joining`).
@@ -186,6 +198,15 @@ impl Net for UnavailableNet {
     async fn forget(&self, _ssid: &str) -> NetResult<proto::ForgetResult> {
         Err(self.reason.clone())
     }
+
+    async fn set_mode(
+        &self,
+        _mode: proto::NetMode,
+        _ssid: &str,
+        _psk: Option<&str>,
+    ) -> NetResult<proto::NetModeResult> {
+        Err(self.reason.clone())
+    }
 }
 
 /// A wifi stack that exists only in memory.
@@ -205,6 +226,8 @@ struct FakeState {
     visible: Vec<(proto::Network, Option<String>)>,
     saved: Vec<String>,
     connected: Option<String>,
+    /// Whose network the radio is on: a joined one, or the access point's.
+    mode: proto::NetMode,
 }
 
 impl FakeNet {
@@ -238,6 +261,7 @@ impl FakeNet {
                 visible,
                 saved: Vec::new(),
                 connected: None,
+                mode: proto::NetMode::Station,
             }),
             joins: JoinTracker::default(),
             hold: std::sync::Mutex::new(None),
@@ -385,6 +409,40 @@ impl Net for FakeNet {
         Ok(proto::ForgetResult {
             removed: state.saved.len() != before,
         })
+    }
+
+    async fn set_mode(
+        &self,
+        mode: proto::NetMode,
+        ssid: &str,
+        psk: Option<&str>,
+    ) -> NetResult<proto::NetModeResult> {
+        match mode {
+            proto::NetMode::Ap => {
+                // The real backend refuses this too, and for the same reason: an open access point
+                // puts every neighbour on the port the robot is driven through.
+                if psk.map(str::len).unwrap_or(0) < 8 {
+                    return Err("an access point needs a passphrase of at least 8 characters".into());
+                }
+                let mut state = self.inner.lock().await;
+                state.mode = proto::NetMode::Ap;
+                state.connected = None;
+                Ok(proto::NetModeResult {
+                    mode: proto::NetMode::Ap,
+                    ssid: Some(ssid.to_owned()),
+                    ip4: Some("10.42.0.1".into()),
+                })
+            }
+            proto::NetMode::Station => {
+                let mut state = self.inner.lock().await;
+                state.mode = proto::NetMode::Station;
+                Ok(proto::NetModeResult {
+                    mode: proto::NetMode::Station,
+                    ssid: state.connected.clone(),
+                    ip4: None,
+                })
+            }
+        }
     }
 }
 
@@ -643,5 +701,41 @@ mod tests {
 
         drop(second);
         assert_eq!(tracker.snapshot(), None);
+    }
+
+    /// The access point mode is a switch, and the refusals matter more than the success: an open
+    /// access point would put every neighbour on the port the robot is driven through.
+    #[tokio::test]
+    async fn a_mode_switch_needs_a_passphrase_and_is_reversible() {
+        let net = FakeNet::new();
+        assert_eq!(net.status().await.unwrap().state, proto::NetState::Disconnected);
+
+        let refused = net
+            .set_mode(proto::NetMode::Ap, "duck-4feb-AP", Some("short"))
+            .await
+            .expect_err("a three-character key must be refused");
+        assert!(refused.contains("8 characters"), "{refused}");
+
+        let refused = net
+            .set_mode(proto::NetMode::Ap, "duck-4feb-AP", None)
+            .await
+            .expect_err("an open access point must be refused");
+        assert!(refused.contains("passphrase"), "{refused}");
+
+        let up = net
+            .set_mode(proto::NetMode::Ap, "duck-4feb-AP", Some("eight-or-more"))
+            .await
+            .expect("the fake rises");
+        assert_eq!(up.mode, proto::NetMode::Ap);
+        assert_eq!(up.ssid.as_deref(), Some("duck-4feb-AP"));
+        assert_eq!(up.ip4.as_deref(), Some("10.42.0.1"));
+
+        // Back to joining networks, and the reply says what is in force rather than what was asked.
+        let down = net
+            .set_mode(proto::NetMode::Station, "duck-4feb-AP", None)
+            .await
+            .expect("the fake falls");
+        assert_eq!(down.mode, proto::NetMode::Station);
+        assert_eq!(down.ssid, None, "nothing is joined after the access point goes");
     }
 }

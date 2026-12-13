@@ -518,6 +518,22 @@ async fn dispatch(
         }
         proto::Call::NetForget(params) => reply(id, service.net.forget(&params.ssid).await),
 
+        proto::Call::NetMode(params) => {
+            // `params` redacts the passphrase in its own Debug, which is what makes logging the
+            // request safe. See `NetModeParams` in duck-ipc-proto.
+            tracing::info!(?params, "switching the wifi mode");
+            // The access point is named after the robot, so a phone standing in a field can tell
+            // which duck it is looking at — `duck-4feb-AP`, not a generic name.
+            let ap = format!("{}-AP", service.store.name());
+            reply(
+                id,
+                service
+                    .net
+                    .set_mode(params.mode, &ap, params.psk.as_deref())
+                    .await,
+            )
+        }
+
         // Read-only, so not gated behind `may_mutate`: "which release is actually running" is the
         // question support asks first, and needing privilege to ask it would put it out of reach of
         // exactly the person diagnosing a robot.

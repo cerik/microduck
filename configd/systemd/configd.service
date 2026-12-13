@@ -90,6 +90,11 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/robot/config /run
+# The access point's profile. NetworkManager reads keyfiles from this directory, and writing one is
+# the only way `configd` raises an AP that survives `ProtectSystem=strict`: `Settings.AddConnection`
+# over D-Bus is refused to a root outside a session (measured on the beta board). It is one file,
+# deleted again when the mode goes back to station.
+ReadWritePaths=/etc/NetworkManager/system-connections
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes

@@ -177,6 +177,11 @@ fn permits(call: &proto::Call) -> bool {
         // with no network cannot be given one any other way, which is what this transport is for.
         NetConnect(_) => true,
         NetForget(_) => true,
+        // Running the robot as its own access point. Routed for the same reason `net.connect` is:
+        // it is the other way to get a phone talking to a robot with no network, and the phone that
+        // switches it on is the one that then has to join it. The passphrase is redacted by a
+        // hand-written `Debug` (`proto::NetModeParams`).
+        NetMode(_) => true,
 
         // Name and identity. Renaming from the app is the reason `system.setName` exists.
         SystemInfo => true,
@@ -750,6 +755,10 @@ mod tests {
             }),
             proto::Call::NetForget(proto::NetForgetParams {
                 ssid: "Home".into(),
+            }),
+            proto::Call::NetMode(proto::NetModeParams {
+                mode: proto::NetMode::Ap,
+                psk: Some("eight-or-more".into()),
             }),
             proto::Call::SystemInfo,
             proto::Call::SystemSetName(proto::SetNameParams {

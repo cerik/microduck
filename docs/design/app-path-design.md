@@ -1246,15 +1246,15 @@ about the wrong address came back empty is a bug, not a policy. The fix is eithe
 up by the identity address btd already has, or to treat the notifier and the write channel as the
 ground truth and leave `Device1.Connected` out of it. Neither is done here.
 
-### 8.9 AP mode ("gateway mode"): feasible on this board, not implemented · **measured**
+### 8.9 AP mode ("gateway mode"): the robot's own hotspot · **measured, implemented**
 
 Asked for because controlling the robot away from any known network currently means the phone runs
 a hotspot, which costs the owner data and battery. The alternative is the robot raising its own AP
 and the phone joining that, leaving the phone's cellular connection in place: the AP subnet carries
 only `10.42.0.0/24`, so nothing is tethered.
 
-Nothing in the tree implements this — `net.*` is `status/scan/connect/forget` and no daemon knows
-the word hotspot. A manual proof was run instead, on the beta robot, 2026-12-12:
+Nothing in the tree implemented this at the time — `net.*` was `status/scan/connect/forget` and no
+daemon knew the word hotspot. A manual proof was run instead, on the beta robot, 2026-12-12:
 
 ```ini
 # /etc/NetworkManager/system-connections/duck-ap.nmconnection
@@ -1287,14 +1287,61 @@ Three things this cost, none of them obvious beforehand:
   succeeded. A phone is expected to behave the same way, so "stay on this network even though it has
   no internet" is a step the app has to teach, not something that happens by itself.
 
-To productize it, three layers and one protocol version: `net.mode` (or `net.ap`) plus a `mode` on
-`NetStatusResult` in `duck-ipc-proto`; the profile lifecycle, address reporting and an idle timeout
-in `configd`; the method gated in `btd`'s routing table alongside `net.connect`; and an app flow that
-hands over to the system WiFi list, because no ordinary app may join a network by itself.
+To productize it, the shape that was followed: `net.mode` in `duck-ipc-proto` with its own
+`NetModeResult { mode, ssid, ip4 }` (rather than a `mode` on `NetStatusResult` — a client that
+reconnects into AP mode still only has `ip4 == 10.42.0.1` to go on, which is the gap left open);
+the profile lifecycle and address polling in `configd`; the method gated in `btd`'s routing table
+alongside `net.connect`; and an app flow that hands over to the system WiFi list, because no
+ordinary app may join a network by itself.
 
 Two rules the measurements make non-negotiable. **The AP may not be open**: port 8443's legacy path
 carries no strong authentication, so everyone on that AP can drive the robot — the PSK should come
 from the app over BLE per session, not from a sticker. And **the mode must not be persisted**: a
 robot that boots into AP mode somewhere with no phone cannot be recovered except by a cable.
+
+#### Implemented, and the one thing the plan above got wrong · **measured 2026-12-13**
+
+`net.mode` exists now (API 74): `NetModeParams { mode: ap | station, psk? }` answers
+`NetModeResult { mode, ssid, ip4 }`; `configd` owns the profile lifecycle (write a keyfile under
+`/etc/NetworkManager/system-connections`, `nmcli connection reload`, `up`, poll for `10.42.0.1`, and
+on the way out `down` + delete the file + `reload`); `btd` routes it beside `net.connect`. Two
+implementation notes worth keeping:
+
+- **`ProtectSystem=strict` makes `/etc` read-only for `configd`**, and the failure reads
+  `could not write …: Read-only file system (os error 30)` — a sandbox setting that looks like a code
+  bug. `ReadWritePaths=/etc/NetworkManager/system-connections` in `configd.service` is part of the
+  feature, not a deployment detail.
+- **`nmcli` rather than `Settings.AddConnection`**: polkit refuses the D-Bus call from a service and
+  says so only as `Insufficient privileges`, while `reload` / `up` / `down` are allowed. Hence the
+  profile is written as a file and then activated by name.
+
+The plan above said the way *out* of AP mode could ride the connection the phone already has — "the
+phone is on the robot's AP, `10.42.0.1` is reachable". That is wrong, and the robot says so plainly:
+
+```
+$ duckctl --host 10.42.0.1 call net.forget '{"ssid":"x"}'
+net.forget is not available over WebRTC
+```
+
+`mediad`'s `permits` treats provisioning as BLE's job, so **both directions of the switch go over
+BLE**. That is also why the app keeps a BLE session for the whole life of the AP instead of dropping
+it after raising it: BLE survives the role change (measured above) and it is the only channel that
+can take the robot back out; the datachannel it is *using* is the one being taken down. The same
+finding from the client side: the app's "change WiFi" page can **scan** over the live session
+(`net.scan` is permitted) but has to hop onto BLE to send `net.connect` — measured with a
+deliberately wrong passphrase, which came back `bad_key · NetworkManager state 120, reason 7` and
+left the robot on its own network.
+
+A phone as the client (same day): joining gives `10.42.0.232`, `ping 10.42.0.1` 0% loss, signalling
+fine — and **ICE fails while mobile data is on**. The candidates the phone offered were
+`10.127.30.150` (cellular) and IPv6; `10.42.0.232` never appeared. With mobile data off the session
+went `transport-connected → channel-open → connected`, H.264 5 fps, 7–11 ms rtt. Nothing on the
+robot can fix that: it is the phone preferring its default route. `net.mode station` then put the
+robot back on its own network within seconds, and the phone returned to that network by itself.
+
+One last trap for any client: the AP's SSID appears in the robot's own `net.scan`. Picking it tells
+the robot to join the network it is serving, which kills the AP (state 120, reason 53) and reads
+exactly like a wrong password. The app labels that row rather than hiding it — hiding a network the
+user can see in the system list is worse than naming what it is.
 
 

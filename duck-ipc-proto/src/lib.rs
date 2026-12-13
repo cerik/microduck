@@ -728,7 +728,14 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// METHOD_NOT_FOUND, and an image whose `microduck-osupdate` predates the switch answers
 /// [`code::NOT_SUPPORTED`] — both fields are then absent from `os.status`, which a client reads
 /// as "this robot has no switch", not as off.
-pub const API_VERSION: u32 = 73;
+/// # v74 — the robot can be its own access point
+///
+/// [`method::NET_MODE`]: switch the wifi between joining a network and running one, so a phone
+/// with no network to join can still reach the robot at `10.42.0.1` ([`NetModeParams`],
+/// [`NetModeResult`]). The mode is **not** persisted — a robot that booted into AP mode somewhere
+/// without its owner cannot be recovered except by a cable — so a reboot always comes back joining
+/// a network. `configd` answers [`code::NOT_SUPPORTED`] when NetworkManager manages no wifi device.
+pub const API_VERSION: u32 = 74;
 
 /// The observation width of the original policy family, which leaves the mouth out.
 ///
@@ -1338,6 +1345,8 @@ pub mod method {
     pub const NET_CONNECT: &str = "net.connect";
     /// Forget a stored network.
     pub const NET_FORGET: &str = "net.forget";
+    /// Run this robot as its own access point, or go back to joining one.
+    pub const NET_MODE: &str = "net.mode";
 
     /// Name, serial, uptime.
     pub const SYSTEM_INFO: &str = "system.info";
@@ -1664,6 +1673,8 @@ pub enum Call {
     NetScan,
     NetConnect(NetConnectParams),
     NetForget(NetForgetParams),
+    /// Run the robot as an access point; see [`method::NET_MODE`].
+    NetMode(NetModeParams),
 
     // ── system.* ─────────────────────────────────────────────────────────────
     SystemInfo,
@@ -1857,6 +1868,7 @@ impl Call {
             Call::NetScan => method::NET_SCAN,
             Call::NetConnect(_) => method::NET_CONNECT,
             Call::NetForget(_) => method::NET_FORGET,
+            Call::NetMode(_) => method::NET_MODE,
             Call::SystemInfo => method::SYSTEM_INFO,
             Call::SystemServices => method::SYSTEM_SERVICES,
             Call::SystemLogs(_) => method::SYSTEM_LOGS,
@@ -1899,6 +1911,7 @@ impl Call {
                 // not a read, and a reboot is the most disruptive thing a client can ask for.
                 | Call::NetConnect(_)
                 | Call::NetForget(_)
+                | Call::NetMode(_)
                 | Call::SystemSetName(_)
                 | Call::SystemReboot
                 | Call::SystemSetPairingPin(_)
@@ -2106,7 +2119,7 @@ impl Call {
             // and `pad.pair` waits on a gamepad for its whole timeout. Both hold the connection
             // for that long, which is what `Operation` is for — and why `net.status` must not be
             // queued behind them.
-            Call::NetConnect(_) | Call::PadPair(_) => (Config, Operation),
+            Call::NetConnect(_) | Call::NetMode(_) | Call::PadPair(_) => (Config, Operation),
 
             // ── padd and tofd ───────────────────────────────────────────────
             //
@@ -2219,6 +2232,7 @@ impl Call {
             Call::RobotSubscribe(p) => encode(p),
             Call::NetConnect(p) => encode(p),
             Call::NetForget(p) => encode(p),
+            Call::NetMode(p) => encode(p),
             Call::SystemLogs(p) => encode(p),
             Call::SystemSetName(p) => encode(p),
             Call::SystemSetPairingPin(p) => encode(p),
@@ -2384,6 +2398,7 @@ impl Call {
             method::NET_SCAN => Call::NetScan,
             method::NET_CONNECT => Call::NetConnect(decode(params)?),
             method::NET_FORGET => Call::NetForget(decode(params)?),
+            method::NET_MODE => Call::NetMode(decode(params)?),
             method::SYSTEM_INFO => Call::SystemInfo,
             method::SYSTEM_SERVICES => Call::SystemServices,
             method::SYSTEM_LOGS => Call::SystemLogs(decode(params)?),
@@ -2603,6 +2618,10 @@ pub mod test_support {
             }),
             Call::NetForget(NetForgetParams {
                 ssid: "Old Network".into(),
+            }),
+            Call::NetMode(NetModeParams {
+                mode: NetMode::Ap,
+                psk: Some("access point key".into()),
             }),
             Call::SystemInfo,
             Call::SystemServices,
@@ -4705,6 +4724,63 @@ impl std::fmt::Debug for NetConnectParams {
 #[serde(deny_unknown_fields)]
 pub struct NetForgetParams {
     pub ssid: String,
+}
+
+/// Which side of the wifi the robot should be on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NetMode {
+    /// Join a network, as usual. The radio goes back to NetworkManager's autoconnect, which
+    /// remembers the last profile it was given.
+    Station,
+    /// Run our own access point, so a phone with nothing to join can still reach the robot.
+    Ap,
+}
+
+/// Ask for [`method::NET_MODE`].
+///
+/// [`Debug`] is hand-written to redact `psk`, for the reason [`NetConnectParams`]' is: the
+/// credential must not be readable afterwards by anyone who can run `journalctl`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetModeParams {
+    pub mode: NetMode,
+    /// The access point's passphrase, read only for [`NetMode::Ap`].
+    ///
+    /// Required there rather than optional: an open AP puts every neighbour on the same port 8443
+    /// the app drives the robot through, and that gateway has no strong authentication of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psk: Option<String>,
+}
+
+impl std::fmt::Debug for NetModeParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetModeParams")
+            .field("mode", &self.mode)
+            .field(
+                "psk",
+                if self.psk.is_some() {
+                    &"<redacted>"
+                } else {
+                    &"<none>"
+                },
+            )
+            .finish()
+    }
+}
+
+/// Answer to [`method::NET_MODE`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetModeResult {
+    /// What is in force *after* the call, not what was asked for: a request the radio refused
+    /// must not be reported as done.
+    pub mode: NetMode,
+    /// The access point's SSID when running one, otherwise the network joined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssid: Option<String>,
+    /// The address a client should use: `10.42.0.1` for the access point, the lease otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip4: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -8012,7 +8088,7 @@ mod tests {
     fn every_call_covers_every_variant() {
         assert_eq!(
             every_call().len(),
-            92,
+            93,
             "a Call variant was added or removed — update every_call() and this count"
         );
     }
@@ -8244,6 +8320,10 @@ mod tests {
                 method::OS_SET,
                 method::NET_CONNECT,
                 method::NET_FORGET,
+                // Running an access point puts the robot on a network of its own making, and the
+                // passphrase with it. `net.status` must stay off this list: what the radio is
+                // doing is the first thing support asks.
+                method::NET_MODE,
                 method::SYSTEM_SET_NAME,
                 method::SYSTEM_REBOOT,
                 method::SYSTEM_SET_PAIRING_PIN,
@@ -9132,6 +9212,32 @@ mod tests {
             psk: None,
         };
         assert!(format!("{open:?}").contains("none"), "{open:?}");
+    }
+
+    /// An access point's passphrase is the same kind of secret as a joined network's, and the
+    /// reason this one matters more is that it is the only thing between a neighbour and the
+    /// port the robot is driven through.
+    #[test]
+    fn an_access_point_key_is_redacted_from_debug_output() {
+        let secret = "duck-ap-9k2x";
+        let params = NetModeParams {
+            mode: NetMode::Ap,
+            psk: Some(secret.into()),
+        };
+        let debug = format!("{params:?}");
+        assert!(
+            !debug.contains(secret),
+            "the access point key reached Debug output: {debug}"
+        );
+        assert!(debug.contains("redacted"), "{debug}");
+        // Still on the wire, or `configd` would be asked to raise an AP with no key.
+        let line = serde_json::to_string(&params).unwrap();
+        assert!(line.contains(secret), "{line}");
+        assert!(
+            line.contains("\"mode\":\"ap\""),
+            "the mode must serialise as the wire spelling: {line}"
+        );
+        assert_eq!(serde_json::from_str::<NetModeParams>(&line).unwrap(), params);
     }
 
     /// The PIN must be redacted for the same reason a wifi key is: it is the only thing standing

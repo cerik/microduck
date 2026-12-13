@@ -77,6 +77,25 @@ const SCAN_WAIT: Duration = Duration::from_secs(10);
 /// How often `LastScan` is re-read while waiting.
 const SCAN_POLL: Duration = Duration::from_millis(250);
 
+/// NetworkManager's name for the access point profile, and the file it is written to.
+///
+/// A keyfile rather than `Settings.AddConnection` over D-Bus: polkit refuses that call to a root
+/// who is not in a session — measured on the beta board, where `nmcli connection add` answers
+/// "Insufficient privileges" under `sudo` over ssh — while writing the same file and activating it
+/// is exactly what a root shell does and is permitted. `autoconnect=false` in the file is what
+/// keeps a reboot from coming up as an access point nobody is there to join.
+const AP_PROFILE: &str = "microduck-ap";
+const AP_KEYFILE: &str = "/etc/NetworkManager/system-connections/microduck-ap.nmconnection";
+
+/// The address a client should use while the robot is its own access point.
+///
+/// NetworkManager's `shared` method hands out this subnet, and the app's empty state has named
+/// this address since long before the feature existed.
+const AP_IP4: &str = "10.42.0.1";
+
+/// How long to wait for the access point to be up. A beacon and a DHCP server, not a join.
+const AP_TIMEOUT: Duration = Duration::from_secs(20);
+
 #[zbus::proxy(
     interface = "org.freedesktop.NetworkManager",
     default_service = "org.freedesktop.NetworkManager",
@@ -222,6 +241,83 @@ impl NetworkManager {
             bus: zbus::Connection::system().await?,
             joins: JoinTracker::default(),
         })
+    }
+
+    /// Run `nmcli`, returning its stdout or its stderr as the error.
+    ///
+    /// Shelling out is the deliberate choice for the access point: the two calls this needs
+    /// (`connection reload`, `connection up`) are permitted to root, where
+    /// `Settings.AddConnection` is not (see [`AP_PROFILE`]), and `nmcli` resolves a profile id for
+    /// us where doing it over D-Bus would mean walking the settings objects.
+    async fn nmcli(&self, args: &[&str]) -> NetResult<String> {
+        let out = tokio::process::Command::new("nmcli")
+            .args(args)
+            .output()
+            .await
+            .map_err(|e| format!("could not run nmcli: {e}"))?;
+        if out.status.success() {
+            return Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+        }
+        Err(format!(
+            "nmcli {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+
+    /// Write the profile, reload NetworkManager's view of the directory, and bring the AP up.
+    async fn raise_ap(&self, ssid: &str, psk: &str) -> NetResult<proto::NetModeResult> {
+        // Replace whatever an earlier call left, so the passphrase in force is the one just given.
+        let _ = std::fs::remove_file(AP_KEYFILE);
+        std::fs::write(AP_KEYFILE, ap_keyfile(ssid, psk))
+            .map_err(|e| format!("could not write {AP_KEYFILE}: {e}"))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(AP_KEYFILE, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("could not restrict {AP_KEYFILE}: {e}"))?;
+        }
+
+        self.nmcli(&["connection", "reload"]).await?;
+        self.nmcli(&["connection", "up", AP_PROFILE]).await?;
+
+        // `up` returns when NetworkManager has *started*; the caller is waiting for an address a
+        // phone can use, and `status` is what reads the one NM actually took.
+        let deadline = tokio::time::Instant::now() + AP_TIMEOUT;
+        loop {
+            let status = self.status().await?;
+            if status.ip4.as_deref() == Some(AP_IP4) {
+                tracing::info!(ssid, ip4 = AP_IP4, "serving an access point");
+                return Ok(proto::NetModeResult {
+                    mode: proto::NetMode::Ap,
+                    ssid: Some(ssid.to_owned()),
+                    ip4: status.ip4,
+                });
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let _ = self.nmcli(&["connection", "down", AP_PROFILE]).await;
+                let _ = std::fs::remove_file(AP_KEYFILE);
+                return Err(format!(
+                    "the access point did not take {AP_IP4} within {AP_TIMEOUT:?}; \
+                     NetworkManager needs `dnsmasq-base` to run one"
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    }
+
+    /// Take the access point down and leave no profile behind.
+    ///
+    /// Succeeds when there was nothing to take down: `net.mode` asks for `station` from a client
+    /// that just wants the radio back, and refusing that because no access point was running would
+    /// make the call unusable for its most likely use — undoing something already undone.
+    async fn lower_ap(&self) -> NetResult<()> {
+        if std::path::Path::new(AP_KEYFILE).exists() {
+            let _ = self.nmcli(&["connection", "down", AP_PROFILE]).await;
+            let _ = std::fs::remove_file(AP_KEYFILE);
+            let _ = self.nmcli(&["connection", "reload"]).await;
+            tracing::info!("access point down; NetworkManager autoconnect takes the radio");
+        }
+        Ok(())
     }
 
     /// The first wifi device NM knows about.
@@ -388,6 +484,38 @@ fn failure_of(state: u32, reason: u32) -> (proto::ConnectFailure, Option<String>
         _ => proto::ConnectFailure::Other,
     };
     (failure, detail)
+}
+
+/// The keyfile for the access point.
+///
+/// NM reads `psk=` verbatim, so a passphrase with `;` or `#` in it is safe here; what is not is a
+/// newline, and [`NetworkManager::set_mode`] refuses anything that would break the file.
+fn ap_keyfile(ssid: &str, psk: &str) -> String {
+    let ssid = ssid.replace(['\n', '\r'], "");
+    let psk = psk.replace(['\n', '\r'], "");
+    format!(
+        "[connection]\n\
+         id={AP_PROFILE}\n\
+         type=wifi\n\
+         autoconnect=false\n\
+         \n\
+         [wifi]\n\
+         mode=ap\n\
+         ssid={ssid}\n\
+         band=bg\n\
+         channel=6\n\
+         \n\
+         [wifi-security]\n\
+         key-mgmt=wpa-psk\n\
+         psk={psk}\n\
+         \n\
+         [ipv4]\n\
+         method=shared\n\
+         address1={AP_IP4}/24\n\
+         \n\
+         [ipv6]\n\
+         method=ignore\n"
+    )
 }
 
 #[async_trait]
@@ -822,6 +950,47 @@ impl Net for NetworkManager {
         Ok(proto::ForgetResult {
             removed: deleted > 0,
         })
+    }
+
+    /// Measured on the beta board: the aic8800 does AP, `shared` hands out `10.42.0.1`, and BLE
+    /// keeps working across the switch — which is what makes the mode recoverable, because the
+    /// phone can always find the robot over BLE to send it back to `station`.
+    async fn set_mode(
+        &self,
+        mode: proto::NetMode,
+        ssid: &str,
+        psk: Option<&str>,
+    ) -> NetResult<proto::NetModeResult> {
+        match mode {
+            proto::NetMode::Ap => {
+                let Some(psk) = psk else {
+                    return Err("an access point needs a passphrase".into());
+                };
+                // An open access point would put every neighbour on the port that drives the
+                // robot: 8443's legacy path has no strong authentication of its own.
+                if psk.replace(['\n', '\r'], "").len() < 8 {
+                    return Err(
+                        "the access point passphrase must be at least 8 characters".to_string(),
+                    );
+                }
+                if self.wifi_device().await?.is_none() {
+                    return Err("NetworkManager manages no wifi device".into());
+                }
+                self.lower_ap().await?;
+                self.raise_ap(ssid, psk).await
+            }
+            proto::NetMode::Station => {
+                self.lower_ap().await?;
+                // Answer with what is in force now. NetworkManager reconnects on its own, so the
+                // address may still be absent for a second or two; the caller polls `net.status`.
+                let status = self.status().await?;
+                Ok(proto::NetModeResult {
+                    mode: proto::NetMode::Station,
+                    ssid: status.ssid,
+                    ip4: status.ip4,
+                })
+            }
+        }
     }
 }
 
