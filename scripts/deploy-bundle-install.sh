@@ -82,6 +82,16 @@ if [ "$DRY" = no ]; then
         || die "the bundle is damaged (a hash above does not match). Copy it again."
 fi
 
+# Not fatal, and nothing else in the bundle needs it: `net.mode ap` — the robot serving its own
+# access point so a phone can drive it without one — is served by NetworkManager's internal DHCP,
+# which is `dnsmasq-base`. A board migrated before this check existed has the daemon installed
+# without it (`--no-install-recommends`), and what an owner sees then is "IP configuration could
+# not be reserved", which names neither the package nor the feature.
+if ! command -v dnsmasq >/dev/null 2>&1; then
+    warn "dnsmasq-base is missing, so \`net.mode ap\` (the robot's own hotspot) cannot serve DHCP.
+  Everything else works. To have it: apt-get install dnsmasq-base"
+fi
+
 # A board that already runs an updater-managed release must not be quietly overlaid: `current`
 # is what the updater swaps, and pointing it at a hand-made directory makes the next update and
 # every rollback reason about a release the updater has never seen.

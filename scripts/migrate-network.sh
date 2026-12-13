@@ -185,8 +185,16 @@ EOF
   fails TLS certificate validation, and apt reports it as a repository error. Check with
   \`timedatectl\` and re-run once NTP has synchronised."
     fi
-    apt-get install -y --no-install-recommends network-manager \
-        || die "could not install network-manager"
+    apt-get install -y --no-install-recommends network-manager dnsmasq-base \
+        || die "could not install network-manager and dnsmasq-base"
+
+    # `dnsmasq-base` is a *Recommends* of network-manager, so the flag above drops it — and
+    # `ipv4.method=shared` is exactly what needs it: the robot serving its own access point
+    # (`net.mode ap`) runs NetworkManager's internal DHCP on that binary. Without it the profile
+    # activates and then fails as "IP configuration could not be reserved", a message that names
+    # neither the missing package nor the feature (measured, docs/design/app-path-design.md §8.9).
+    command -v dnsmasq >/dev/null 2>&1 \
+        || die "network-manager installed but dnsmasq-base is missing; \`net.mode ap\` cannot serve DHCP"
 
     command -v nmcli >/dev/null 2>&1 || die "network-manager installed but nmcli is missing"
 }
