@@ -331,7 +331,7 @@ fn permits(call: &proto::Call) -> bool {
         // And unlike the update case there is nothing to defer *to*: provisioning is what BLE
         // exists for, because "a robot that has never seen a network cannot be configured over
         // that network" — while a robot reachable over WebRTC demonstrably has one.
-        NetConnect(_) | NetForget(_) => false,
+        NetConnect(_) | NetForget(_) | NetMode(_) => false,
 
         // Bonding a gamepad needs a pad in the room, in pairing mode, in a fifteen-second window.
         // A remote peer cannot satisfy any of that, so permitting it would only offer a button
