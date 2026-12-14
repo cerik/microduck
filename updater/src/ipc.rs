@@ -1012,6 +1012,7 @@ impl Server {
             | Call::NetScan
             | Call::NetConnect(_)
             | Call::NetForget(_)
+            | Call::NetMode(_)
             | Call::SystemInfo
             | Call::SystemServices
             | Call::SystemLogs(_)
