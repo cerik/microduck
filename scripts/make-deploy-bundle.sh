@@ -198,7 +198,9 @@ for conf in updater/systemd/sysusers.d/*.conf btd/systemd/sysusers.d/*.conf \
 done
 
 # Config, plus the recovery scripts the units and `robotctl` reach for.
-cp deploy/robotd.toml "$PAYLOAD/deploy/robotd.toml.full"
+#
+# No `robotd.toml.full`: the profile copied into `profiles/` below is the whole annotated
+# template with its board's values switched on, and it is the only robotd.toml a board gets.
 cp deploy/updater.toml "$PAYLOAD/deploy/updater.toml.example"
 cp deploy/journald.conf.d/10-robot.conf "$PAYLOAD/deploy/"
 # The trust anchor `updaterd` refuses to start without: "no trusted keys in /etc/robot/trusted_keys

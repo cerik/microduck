@@ -432,9 +432,10 @@ fi
 
 # ── config ────────────────────────────────────────────────────────────────────────────
 #
-# Never overwritten: this file is per-robot, it is the one an operator edits, and a re-run of
-# this installer must not undo that. The full annotated default goes beside it as
-# `robotd.toml.full`, which is a reference copy and not the file robotd reads.
+# One robotd.toml and no other. The profile installed here is the full annotated template with
+# this board's values switched on, so the one file is both the config robotd reads and the
+# documentation of everything it leaves at its default. Never overwritten: it is per-robot, and
+# a re-run of this installer must not undo what an operator changed in it.
 run install -d -m 755 "$CONFIG_DIR" "$KEYS_DIR"
 # Without these `updaterd` exits on startup and `hello` answers "Updater is not answering" on
 # every transport -- the one call a client makes before anything else, so the failure looks like
@@ -461,8 +462,36 @@ if [ -f "${BUNDLE}/profiles/${PROFILE}.toml" ] && [ "$DRY" = no ]; then
     install -d "${INSTALL_DIR}/profiles"
     cp "${BUNDLE}/profiles/${PROFILE}.toml" "${INSTALL_DIR}/profiles/"
 fi
-if [ -f "${INSTALL_DIR}/deploy/robotd.toml.full" ]; then
-    run cp "${INSTALL_DIR}/deploy/robotd.toml.full" "${CONFIG_DIR}/robotd.toml.full"
+# Older bundles put a second copy of the template here as `robotd.toml.full`. There is one
+# file now — the full template *is* robotd.toml — so drop the leftover.
+if [ -f "${CONFIG_DIR}/robotd.toml.full" ]; then
+    say "removing the old ${CONFIG_DIR}/robotd.toml.full (the full template is robotd.toml now)"
+    run rm -f "${CONFIG_DIR}/robotd.toml.full"
+fi
+# robotd reads two layers: the base `${CONFIG_DIR}/robotd.toml`, and the owner's layer
+# `/var/lib/robot/robotd.toml`, which is what `robotctl configure` writes and what an OS update
+# keeps. The base installed above is the whole profile, so the owner's layer starts out empty —
+# and the file has to exist for it to stay that way. With no user layer, robotd's first start
+# adopts every live value in the base that no shipped template ever set (`protocol =
+# "feetech-sts"`, `gain = 40`, …) as if an owner had typed it: it copies them into the user
+# layer and comments them out of the base. An empty layer answers that question in advance —
+# nothing to move, the base stays the profile as installed, and the layer holds only what is
+# changed on this robot afterwards.
+ROBOT_STATE=/var/lib/robot
+USER_LAYER="${ROBOT_STATE}/robotd.toml"
+if [ -e "$USER_LAYER" ]; then
+    say "keeping the existing ${USER_LAYER}"
+elif [ "$DRY" = yes ]; then
+    printf '    would write an empty user layer: %s\n' "$USER_LAYER"
+else
+    say "writing an empty user layer: ${USER_LAYER}"
+    install -d -m 755 "$ROBOT_STATE"
+    cat > "$USER_LAYER" <<'EOF'
+# This robot's own settings, layered over /etc/robot/robotd.toml key by key.
+# Change them with `robotctl configure`. This file survives OS updates; that one does not.
+# Nothing here yet: every value comes from the profile installed in /etc/robot/robotd.toml.
+EOF
+    chmod 644 "$USER_LAYER"
 fi
 
 # ── the voice bank and the policy set ─────────────────────────────────────────────────

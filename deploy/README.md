@@ -407,24 +407,35 @@ command in its closing report and `robotctl` names it on the failure rather than
 
 `deploy/robotd.toml` is the exhaustive reference, and every value in it is a default. A robot
 whose servos or IMU are not the prototype's starts from one of the profiles in `deploy/profiles/`
-instead, installed as `/etc/robot/robotd.toml`:
+instead, installed as `/etc/robot/robotd.toml` — the only robotd.toml the board has:
 
 ```
 deploy/profiles/radxa-hd1910.toml   Radxa Zero 3W + Robot HAT + 15 Feetech HD-1910 servos
                                     + a DK_IMU2TTL board on the servo bus
 ```
 
-A profile is a **minimal** file on purpose: every key it omits takes its built-in default, so it
-reads as the list of decisions that differ from the prototype rather than a copy of this one. The
-numbers in it are bench measurements with their conditions written beside them — read the whole
-file before changing any of them, because several are deliberately *outside* the range the
-policies were trained in and saying so is the point (`robotd-params/src/lib.rs` asserts the
+A profile is the **whole annotated template** with the lines that board needs switched on in
+place: what is not commented is the board's settings, what is commented is the built-in default.
+One file is both the configuration robotd reads and the documentation of every key it leaves
+alone. The numbers in it are bench measurements with their conditions written beside them — read
+the whole file before changing any of them, because several are deliberately *outside* the range
+the policies were trained in and saying so is the point (`robotd-params/src/lib.rs` asserts the
 values, so a typo fails `cargo test -p robotd-params` rather than a robot).
 
-Copy it into place over the reference file; do not merge the two:
+The installer copies the profile into place only when `/etc/robot/robotd.toml` does not exist
+yet, and it writes an empty user layer at `/var/lib/robot/robotd.toml` beside it. That empty file
+matters: with no user layer, robotd's first start adopts every live value in the base that no
+shipped template ever set (`protocol = "feetech-sts"`, `gain = 40`, …) as an owner's edit — it
+moves them into the user layer and comments them out of the base. With the layer present the base
+stays exactly as installed, and `robotctl configure` writes later changes to the layer only, key
+by key, over the profile.
+
+To install it by hand on a board that has neither file:
 
 ```bash
 sudo install -m 0644 deploy/profiles/radxa-hd1910.toml /etc/robot/robotd.toml
+sudo install -d -m 755 /var/lib/robot
+printf '# Nothing here yet: every value comes from /etc/robot/robotd.toml.\n' | sudo tee /var/lib/robot/robotd.toml >/dev/null
 sudo systemctl restart robotd
 ```
 

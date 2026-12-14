@@ -87,38 +87,6 @@ port = "/dev/ttyS2"
 # impact_guard_v_fast = 7
 # impact_guard_pwm_fast = 40
 
-# Every value below that is commented out shows the built-in default. LEAVE IT COMMENTED
-# unless this robot genuinely needs a different value: install.sh copies this file to
-# /etc/robot/robotd.toml once and never overwrites it, so an uncommented value is frozen on
-# the board forever while releases move on. That is exactly how a fleet ended up standing at
-# kP 120 while the release default said 160.
-
-[control]
-# Control loop rate, Hz.
-#
-# 50 is inherited from the prototype, where it was chosen on a Raspberry Pi Zero 2W. It
-# has never been re-derived on the Radxa. Before trusting it, measure: `bench_dynamixel_bus`
-# in microduck_runtime reports achieved rate, jitter, bus utilisation and error counts at a
-# given rate, and the loop's own five-minute summary reports the same from inside robotd.
-hz = 50
-
-# Per-tick EMA smoothing on incoming commands: `cmd += alpha * (target - cmd)`. The
-# prototype's `--cmd-alpha` / `--head-alpha` — a stick snap becomes a ramp the gait can
-# follow. 1.0 is pass-through. `cmd_alpha` covers the velocity twist; `head_alpha` covers
-# head targets and the body pose.
-# cmd_alpha = 0.2
-# head_alpha = 0.2
-
-# Whether the state stream carries measured joint velocity and load — `velocities` and
-# `currents_ma` on `robot.state`. The servos report both in the same twelve-byte read as
-# position, so the bus cost is zero; what it costs is frame size, about 10-12%, or +15 to
-# +19 KB/s at 50 Hz to a subscriber taking every tick.
-#
-# Turn it off and both blocks are absent from the frame — which is exactly what a daemon
-# predating them sends, and is not the same as reporting zero. Nothing in this daemon reads
-# them back, so off costs the robot nothing but the information.
-# publish_velocity_and_load = true
-
 # Which wire protocol the servos speak: "dynamixel-xl330" (Protocol 2.0, the XL330 builds) or
 # "feetech-sts" (Feetech's SCS/STS v1, the HD-1910 builds). Everything above `RobotIo` is
 # protocol-agnostic, so this value is the whole of what picks a backend — and a Feetech bus
@@ -191,6 +159,38 @@ hz = 50
 
 # Sensor-to-trunk mounting rotation, the same convention as `[bus.imu] mount`.
 # mount = [1.0, 0.0, 0.0, 0.0]
+
+# Every value below that is commented out shows the built-in default. LEAVE IT COMMENTED
+# unless this robot genuinely needs a different value: install.sh copies this file to
+# /etc/robot/robotd.toml once and never overwrites it, so an uncommented value is frozen on
+# the board forever while releases move on. That is exactly how a fleet ended up standing at
+# kP 120 while the release default said 160.
+
+[control]
+# Control loop rate, Hz.
+#
+# 50 is inherited from the prototype, where it was chosen on a Raspberry Pi Zero 2W. It
+# has never been re-derived on the Radxa. Before trusting it, measure: `bench_dynamixel_bus`
+# in microduck_runtime reports achieved rate, jitter, bus utilisation and error counts at a
+# given rate, and the loop's own five-minute summary reports the same from inside robotd.
+hz = 50
+
+# Per-tick EMA smoothing on incoming commands: `cmd += alpha * (target - cmd)`. The
+# prototype's `--cmd-alpha` / `--head-alpha` — a stick snap becomes a ramp the gait can
+# follow. 1.0 is pass-through. `cmd_alpha` covers the velocity twist; `head_alpha` covers
+# head targets and the body pose.
+# cmd_alpha = 0.2
+# head_alpha = 0.2
+
+# Whether the state stream carries measured joint velocity and load — `velocities` and
+# `currents_ma` on `robot.state`. The servos report both in the same twelve-byte read as
+# position, so the bus cost is zero; what it costs is frame size, about 10-12%, or +15 to
+# +19 KB/s at 50 Hz to a subscriber taking every tick.
+#
+# Turn it off and both blocks are absent from the frame — which is exactly what a daemon
+# predating them sends, and is not the same as reporting zero. Nothing in this daemon reads
+# them back, so off costs the robot nothing but the information.
+# publish_velocity_and_load = true
 
 [update_gate]
 # What decides `healthy`, and therefore what the update system rolls back on.
