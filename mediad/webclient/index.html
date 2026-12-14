@@ -316,9 +316,12 @@
     <section id="s-do">
       <h2>do · sound</h2>
       <div class="row">
-        <!-- Filled from `robot.policies` when the channel opens. Which skills a robot has is
-             config, so a list written here would be five guesses: wrong on a robot that has been
-             given a bow, and offering a dead entry on one that has had a kick taken away. -->
+        <!-- Filled when the channel opens from `robot.policies` (the configurable one-shot
+             skills, `[[policy.skill]]`) and `robot.skills.built_in` (the names `robot.do` also
+             answers to that are not table entries: ground_pick, sit_toggle). Which skills a
+             robot has is config, so a list written here would be five guesses: wrong on a robot
+             that has been given a bow, and offering a dead entry on one that has had a kick
+             taken away. -->
         <select id="skill" data-needs-channel>
           <option value="">asking the robot…</option>
         </select>
@@ -1411,7 +1414,13 @@ function startTelemetry() {
   // 2 Hz: enough to watch a robot, and decimation is server-side and per-subscriber, so this costs
   // the robot a twenty-fifth of what a digital twin at 50 Hz would.
   call("robot.subscribe", { hz: 2 }, true).catch(() => {});
-  call("robot.policies", {}, true).then(onPolicies).catch(() => {});
+  // `robot.skills` rides along: `robot.policies.skills` names only the configurable one-shots,
+  // and the built-ins `robot.do` answers to (`ground_pick`, `sit_toggle`) are reported apart,
+  // in `robot.skills.built_in`. A daemon too old to know `robot.skills` answers null instead.
+  Promise.all([
+    call("robot.policies", {}, true),
+    call("robot.skills", {}, true).catch(() => null),
+  ]).then(([policies, skills]) => onPolicies(policies, skills)).catch(() => {});
   poll();
   healthTimer = setInterval(poll, 2000);
   statsTimer = setInterval(readStats, 1000);
@@ -1460,12 +1469,20 @@ async function poll() {
 // page's assumption. A build that shipped the five names would be wrong in both directions on any
 // robot somebody has configured — missing the bow they added, offering the kick they removed.
 //
+// The answer is two lists. `robot.policies.skills` names the configurable one-shots
+// (`[[policy.skill]]` in robotd.toml). `ground_pick` and `sit_toggle` are built-ins `robot.do`
+// also answers to and are not table entries, so they are not in that list — the robot reports
+// them in `robot.skills.built_in`, already filtered to the ones it can actually do. Reading only
+// the first list is how the ground pick and the sit toggle went missing from this menu.
+//
 // An empty list means the robot did not say, which is an older daemon rather than a robot with no
 // skills; the five it certainly has are better than an empty menu, and the distinction matters
 // because one of those is a robot to update and the other is a robot to leave alone.
-function onPolicies(policies) {
+function onPolicies(policies, skills) {
   const menu = $("skill");
-  const names = (policies && policies.skills) || [];
+  const configured = (policies && policies.skills) || [];
+  const builtIn = ((skills && skills.built_in) || []).filter((name) => !configured.includes(name));
+  const names = [...configured, ...builtIn];
   const pretty = { sit_toggle: "sit ⇄ stand", ground_pick: "ground pick",
                    kick_left: "kick left", kick_right: "kick right" };
   const list = names.length ? names
