@@ -94,7 +94,10 @@ ReadWritePaths=/var/lib/robot/config /run
 # the only way `configd` raises an AP that survives `ProtectSystem=strict`: `Settings.AddConnection`
 # over D-Bus is refused to a root outside a session (measured on the beta board). It is one file,
 # deleted again when the mode goes back to station.
-ReadWritePaths=/etc/NetworkManager/system-connections
+# `-` tolerates a missing directory: on a board without NetworkManager installed,
+# configd still starts and answers net.state=unavailable instead of dying in a
+# systemd namespace restart loop.
+ReadWritePaths=-/etc/NetworkManager/system-connections
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes

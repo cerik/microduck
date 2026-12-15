@@ -7,10 +7,13 @@
 #   --setup-board         run the repository's full bring-up afterwards (audio, camera, ToF,
 #                         Bluetooth) — needs network and a DUCK_TOKEN on a private repository
 #   --all-units           enable every shipped daemon, not just robotd and configd
-#   --app                 also make this robot ready for the phone app: video and control on
-#                         8443, `hello`, BLE with pairing, and wifi under NetworkManager so it
-#                         can be scanned and configured from the phone. One reboot finishes it;
-#                         see `app-support.sh`. Implies mediad, btd and updaterd.
+#   --app                 make this robot ready for the phone app (the default): video and
+#                         control on 8443, `hello`, BLE with pairing, and wifi under
+#                         NetworkManager so it can be scanned and configured from the phone.
+#                         One reboot finishes it; see `app-support.sh`. Implies mediad, btd
+#                         and updaterd, and installs the GStreamer runtime first.
+#   --no-app              minimal install: robotd + configd only; skips GStreamer, app support
+#                         and the wifi cutover
 #   --with-updater        also enable updaterd and the boot-check timer (needs a real
 #                         /etc/robot/updater.toml with a repository this robot can reach)
 #   --force               replace a `current` that an updater installed
@@ -41,7 +44,7 @@ PROFILE=radxa-hd1910
 SETUP_BOARD=auto
 UNITS=default
 WITH_UPDATER=no
-APP=no
+APP=yes
 FORCE=no
 START=yes
 DRY=no
@@ -53,11 +56,12 @@ while [ $# -gt 0 ]; do
         --setup-board)      SETUP_BOARD=yes ;;
         --all-units)        UNITS=all ;;
         --app)              APP=yes ;;
+        --no-app)           APP=no ;;
         --with-updater)     WITH_UPDATER=yes ;;
         --force)            FORCE=yes ;;
         --no-start)         START=no ;;
         --dry-run)          DRY=yes ;;
-        -h|--help)          sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)          sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -352,6 +356,16 @@ run ln -sfn "bundle-${VERSION}" "${INSTALL_ROOT}/current"
 #
 # Only a warning either way: `robotd`, the servo bus and the policies do not touch GStreamer,
 # and a robot with no camera is a working robot.
+if [ "$DRY" = no ] && [ "$APP" = yes ]; then
+    if [ -f "${BUNDLE}/setup-gstreamer.sh" ]; then
+        say "installing GStreamer runtime for mediad"
+        sh "${BUNDLE}/setup-gstreamer.sh" ||
+            warn "setup-gstreamer.sh failed — mediad may stay unavailable until it is re-run:
+  sudo ${BUNDLE}/setup-gstreamer.sh"
+    else
+        warn "this bundle carries no setup-gstreamer.sh; mediad will need GStreamer installed by hand"
+    fi
+fi
 if [ "$DRY" = no ] && [ -x "${INSTALL_DIR}/bin/mediad" ]; then
     if probe="$(timeout 5 "${INSTALL_DIR}/bin/mediad" --version 2>&1)"; then
         :
@@ -620,9 +634,10 @@ fi
 
 # ── the phone app ────────────────────────────────────────────────────────────────────
 #
-# Opt-in, and after the daemons rather than among them: this is the one group of settings that
-# exists for a *client* instead of for the robot. Runs even with `--no-start`, because most of it
-# is configuration; `app-support.sh` is the one place that decides what it can turn on.
+# On by default, and after the daemons rather than among them: this is the one group of settings
+# that exists for a *client* instead of for the robot. `--no-app` is the minimal robot-only path.
+# Runs even with `--no-start`, because most of it is configuration; `app-support.sh` is the one
+# place that decides what it can turn on.
 if [ "$APP" = yes ] && [ "$DRY" = no ]; then
     printf '\n'
     if [ -f "${BUNDLE}/app-support.sh" ]; then

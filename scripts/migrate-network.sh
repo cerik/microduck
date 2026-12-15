@@ -179,7 +179,7 @@ EOF
     # --no-install-recommends: the recommends pull in ModemManager, and this robot has no
     # modem. apt-get rather than apt, which warns about unstable CLI output in scripts.
     export DEBIAN_FRONTEND=noninteractive
-    if ! apt-get update -qq; then
+    if ! apt-get update; then
         die "apt-get update failed, so NetworkManager cannot be installed.
   On a board with no battery-backed RTC this is usually the clock: a system reading 1970
   fails TLS certificate validation, and apt reports it as a repository error. Check with
