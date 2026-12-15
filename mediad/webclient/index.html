@@ -573,9 +573,9 @@ function within(what, promise) {
   ]);
 }
 
-// Full deflection, matching `padd`'s defaults rather than inventing a second set of numbers:
-// 0.3 m/s and 1.5 rad/s. The robot clamps what it must; these are what a stick at the stop means.
-const MAX_LINEAR = 0.3;
+// Full deflection: 0.15 m/s linear (the speed the 2026-12-08 walk tests used) and 1.5 rad/s
+// angular. Keep the linear cap here so full stick on newer policies does not walk faster.
+const MAX_LINEAR = 0.15;
 const MAX_ANGULAR = 1.5;
 // Continuous intents are resent, not latched. `safety.deadman_ms` is 500, so 10 Hz has margin for
 // a link that hiccups without the robot deciding the client is gone.

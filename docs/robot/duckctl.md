@@ -236,7 +236,8 @@ it lets a browser through:
 [`webrtc-console.md` §2.2](../design/webrtc-console.md#22-duckctl-open).
 
 What is on it: the camera with the link's bitrate, frame rate, loss and round trip beside it; two
-pads and the keys `W`/`A`/`S`/`D` and `Q`/`E` to drive, at a gamepad's 0.3 m/s and 1.5 rad/s; a drag
+pads and the keys `W`/`A`/`S`/`D` and `Q`/`E` to drive, at 0.15 m/s linear (the 2026-12-08
+test speed) and 1.5 rad/s; a drag
 on the picture to look at a point; enable, init, relax, stop and shutdown; the voice bank as a
 menu and **the skills as a menu the robot fills** — which skills a robot has is config, so the
 page asks the robot rather than offering a list it guessed: `robot.policies` for the configurable
