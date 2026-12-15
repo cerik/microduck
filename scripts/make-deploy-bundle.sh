@@ -6,6 +6,7 @@
 #   ./scripts/make-deploy-bundle.sh --policies ~/policies # local ONNX set to carry along
 #   ./scripts/make-deploy-bundle.sh --docker              # no zig on this machine
 #   ./scripts/make-deploy-bundle.sh --no-build            # re-package what target/ already holds
+#   ./scripts/make-deploy-bundle.sh --servo-web DIR       # carry servo-web as tools/servo-web (optional)
 #
 # Output: `dist/microduck-bundle-<version>-aarch64.tar.gz`. Copy it to the board, unpack, run
 # `install.sh`. No signature, no GitHub release, no network on the board — which is the point:
@@ -32,6 +33,7 @@ BUILD=yes
 DOCKER=no
 ORT_TGZ=""
 POLICIES_DIR=""
+SERVO_WEB=""
 PROFILE=radxa-hd1910
 
 while [ $# -gt 0 ]; do
@@ -41,8 +43,9 @@ while [ $# -gt 0 ]; do
         --docker)       DOCKER=yes ;;
         --ort)          shift; ORT_TGZ="$1" ;;
         --policies)     shift; POLICIES_DIR="$1" ;;
+        --servo-web)    shift; SERVO_WEB="$1" ;;
         --profile)      shift; PROFILE="$1" ;;
-        -h|--help)      sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)      sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -274,6 +277,28 @@ for helper in status.sh uninstall.sh setup-gstreamer.sh app-support.sh migrate-n
     tr -d '\r' < "$src" > "$STAGE/${helper}"
     chmod 755 "$STAGE/${helper}"
 done
+# Optional servo-web toolkit: an on-demand online calibration web service. It is carried for the
+# operator to start by hand when needed — it is deliberately outside payload/, install.sh never
+# copies or starts it, and the noisy local state directories are not packaged.
+if [ -n "$SERVO_WEB" ]; then
+    [ -d "$SERVO_WEB" ] || die "no such servo-web directory: $SERVO_WEB"
+    [ -f "$SERVO_WEB/server.py" ] || die "no server.py in $SERVO_WEB (not the servo-web toolkit?)"
+    say "bundling servo-web toolkit from $SERVO_WEB"
+    mkdir -p "$STAGE/tools/servo-web"
+    ( cd "$SERVO_WEB" && tar -cf - \
+        --exclude='./.git' --exclude='./calib' --exclude='./logs' \
+        --exclude='./.venv' --exclude='./.pytest_cache' \
+        --exclude='./__pycache__' --exclude='*/__pycache__' \
+        --exclude='*.pyc' --exclude='./poses/.trash' \
+        --exclude='./imu-jlink.json' --exclude='./imu-jlink.local.json' \
+        --exclude='./8081.pid' --exclude='./8081.log' . ) |
+        tar -C "$STAGE/tools/servo-web" -xf -
+    # The bundle may be built from a checkout whose shell scripts lost their executable bit;
+    # make the start/stop helpers runnable in the unpacked bundle regardless.
+    find "$STAGE/tools/servo-web" -type f -name '*.sh' -exec chmod 755 {} +
+else
+    warn "no --servo-web toolkit given; bundle will not carry the optional servo-web calibration tool"
+fi
 printf '%s\n' "$VERSION" > "$STAGE/VERSION"
 printf 'revision=%s\nbuilt=%s\nprofile=%s\n' "$SHA" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     "$PROFILE" > "$STAGE/BUILD-INFO"
@@ -284,10 +309,12 @@ printf 'revision=%s\nbuilt=%s\nprofile=%s\n' "$SHA" "$(date -u +%Y-%m-%dT%H:%M:%
 # The deploy-time helpers above are excluded, and that is deliberate: `sha256sum -c` fails on a
 # *missing* file, so hashing them would mean an operator who moved one after using it made the
 # next `install.sh` refuse with "the bundle is damaged". They are scripts to read and run, not
-# things the daemon depends on.
+# things the daemon depends on. The optional `tools/` toolkit is excluded for the same reason:
+# install.sh does not use it, and the operator may move or delete it after enabling it.
 ( cd "$STAGE" && find . -type f ! -name MANIFEST.sha256 \
         ! -path './status.sh' ! -path './uninstall.sh' ! -path './setup-gstreamer.sh' \
-        ! -path './app-support.sh' ! -path './migrate-network.sh' |
+        ! -path './app-support.sh' ! -path './migrate-network.sh' \
+        ! -path './tools/*' |
         sed 's|^\./||' | sort |
     while IFS= read -r f; do sha256sum "$f"; done > MANIFEST.sha256 )
 
