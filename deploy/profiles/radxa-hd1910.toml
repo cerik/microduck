@@ -105,8 +105,8 @@ protocol = "feetech-sts"
 
 # Scales a policy gain (`[policy] gain`, nominally 200) into Feetech's 0-254 P register.
 # Feetech's P is not the XL330's kP in disguise: calibrate it on the bench with a step response.
-# 0.5 against a gain of 40 puts P at 20, which is where an HD-1910 build was measured to track
-# 13° targets to 3° and hold without saturating.
+# With this board's gain = 12 below, 0.5 gives effective P = 6, the training nominal stiffness.
+# The HD-1910 D gain (Kd, EEPROM 22 / RAM 51) must be 0 before judging any P value.
 p_scale = 0.5
 
 # Milliamps per `present_current` count. An STS reports 6.5 mA units; a custom model may not.
@@ -274,10 +274,9 @@ mode = "walk"
 # swaps the network live; `robotctl policy reset [slot]` removes it again. The literal "none"
 # disables an optional slot outright.
 #
-# All must be 61-input, 14-output: every alpha policy is obs[1,61] -> actions[1,14], and
-# robotd checks that at load rather than discovering it mid-stride. (microduck_runtime also
-# ships a 51-D family — legacy 3-value command — which robotd refuses at load with
-# "observation width is 51, expected 61".)
+# robotd checks each policy's tensor widths at load rather than discovering a mismatch
+# mid-stride: this build (mouth-v1) takes obs[1,65] -> actions[1,15] and refuses older
+# 61/14 exports.
 #
 # Walk-mode defaults, spelled out, all under /opt/robot/policies/current/:
 # walk        = "velstand.onnx"          walks on a twist, stands still at zero command
@@ -293,16 +292,19 @@ mode = "walk"
 # a startup failure rather than a build one — robotd reports it through robot.health and
 # holds its pose. scripts/install.sh installs it; ORT_DYLIB_PATH overrides where to look.
 
-# Scales raw policy output into a joint offset. Unset resolves per mode: 0.9 walking (the
-# prototype's current alpha default), 0.8 roller.
-action_scale = 1.1
+# Scales raw policy output into a joint offset. 1.0 is the value the policies are trained
+# with, not a tuning knob: 0.5 makes the legs drag and 1.3 spikes current. Unset resolves per
+# mode: 0.9 walking, 0.8 roller.
+action_scale = 1.0
 
 # The standing policy is trained to be applied whole.
 # standing_action_scale = 1.0
 # Standing runs softer, at this fraction of `gain`. The prototype's --standing-kp-ratio.
 # standing_gain_ratio = 0.8
-# Position P gain while running.
-gain = 40
+# Position P gain while running. Effective Feetech P = gain * p_scale = 12 * 0.5 = 6,
+# matching the training actuator's nominal stiffness (kp_fw 5). Kd must be 0 first.
+# Do not use the old 40 / action_scale 1.1 tuning: it was measured with factory Kd = 40.
+gain = 12
 
 # First-order low-pass on the head and leg joint targets, as a blend factor in (0, 1].
 # 1.0 is pass-through (off). Unset resolves per mode: 0.5 / 0.7 walking — the values the
@@ -520,7 +522,10 @@ limp_fall_pose_gain = 10
 # nothing run. Only the walking and standing networks are watched — a skill, a sit or a
 # limp-fall is never paused. If it ever pauses a robot that is walking normally, this is the
 # switch.
-# enabled = true
+#
+# This HD-1910 bench robot runs on a desk where the classifier read p=0.98 on a robot nobody
+# was holding and paused the walk; disabled here until that false positive is resolved.
+enabled = false
 
 # The classifier. Ships in the release (models/pickup_detector.onnx); "none" disables it.
 # model = ".../current/models/pickup_detector.onnx"
@@ -928,7 +933,9 @@ limp_fall_pose_gain = 10
 #
 # The pattern ignores `quality` and runs at 256x144@5: it exists to make the session reachable,
 # and drawing a 720p30 one in software cost five times what the camera it stands in for does.
-# source = "camera"
+#
+# This board has no camera: stream the test pattern so the WebRTC control channel still works.
+source = "test"
 
 # Frame size and rate, as one name: 1080p30, 720p30, 720p15 or 360p30.
 #

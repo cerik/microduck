@@ -6224,14 +6224,23 @@ mod tests {
             "DK_IMU2TTL reports 16.4 counts per deg/s, not the official 57.14"
         );
         assert_eq!(
-            p.policy.gain, 40,
-            "P 20 on the wire: Feetech's 0.5 scale against gain 40"
+            p.policy.gain, 12,
+            "P 6 on the wire: Feetech's 0.5 scale against gain 12, the training nominal stiffness"
         );
-        assert_eq!(p.policy.action_scale, Some(1.1));
+        assert_eq!(p.policy.action_scale, Some(1.0));
         assert_eq!(p.policy.mouth_closed_deg, Some(0.0));
         assert_eq!(p.policy.soft_start_ms, Some(1500.0));
         assert_eq!(p.safety.gain_limp, 3);
         assert_eq!(p.safety.limp_fall_pose_gain, 10);
+        assert!(
+            !p.pickup.enabled,
+            "desk pickup false positive (p=0.98) pauses the walk; disabled for this build"
+        );
+        assert_eq!(
+            p.media.source,
+            MediaSource::Test,
+            "this board has no camera; the test pattern keeps WebRTC reachable"
+        );
     }
 
     #[test]

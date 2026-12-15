@@ -473,7 +473,7 @@ fi
 # keeps. The base installed above is the whole profile, so the owner's layer starts out empty —
 # and the file has to exist for it to stay that way. With no user layer, robotd's first start
 # adopts every live value in the base that no shipped template ever set (`protocol =
-# "feetech-sts"`, `gain = 40`, …) as if an owner had typed it: it copies them into the user
+# "feetech-sts"`, `gain = 12`, …) as if an owner had typed it: it copies them into the user
 # layer and comments them out of the base. An empty layer answers that question in advance —
 # nothing to move, the base stays the profile as installed, and the layer holds only what is
 # changed on this robot afterwards.

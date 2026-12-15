@@ -418,14 +418,15 @@ A profile is the **whole annotated template** with the lines that board needs sw
 place: what is not commented is the board's settings, what is commented is the built-in default.
 One file is both the configuration robotd reads and the documentation of every key it leaves
 alone. The numbers in it are bench measurements with their conditions written beside them — read
-the whole file before changing any of them, because several are deliberately *outside* the range
-the policies were trained in and saying so is the point (`robotd-params/src/lib.rs` asserts the
-values, so a typo fails `cargo test -p robotd-params` rather than a robot).
+the whole file before changing any of them (`robotd-params/src/lib.rs` asserts the values, so a
+drift from the verified HD-1910 settings fails `cargo test -p robotd-params` rather than a robot).
+The policy values are the verified ones: `gain = 12` (`P = 6` with `p_scale = 0.5`) and
+`action_scale = 1.0`; the old `40 / 1.1` pair was measured with factory `Kd = 40` and is invalid.
 
 The installer copies the profile into place only when `/etc/robot/robotd.toml` does not exist
 yet, and it writes an empty user layer at `/var/lib/robot/robotd.toml` beside it. That empty file
 matters: with no user layer, robotd's first start adopts every live value in the base that no
-shipped template ever set (`protocol = "feetech-sts"`, `gain = 40`, …) as an owner's edit — it
+shipped template ever set (`protocol = "feetech-sts"`, `gain = 12`, …) as an owner's edit — it
 moves them into the user layer and comments them out of the base. With the layer present the base
 stays exactly as installed, and `robotctl configure` writes later changes to the layer only, key
 by key, over the profile.

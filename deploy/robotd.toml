@@ -104,8 +104,8 @@ port = "/dev/ttyS2"
 
 # Scales a policy gain (`[policy] gain`, nominally 200) into Feetech's 0-254 P register.
 # Feetech's P is not the XL330's kP in disguise: calibrate it on the bench with a step response.
-# 0.5 against a gain of 40 puts P at 20, which is where an HD-1910 build was measured to track
-# 13° targets to 3° and hold without saturating.
+# The HD-1910 profile uses p_scale = 0.5 with gain = 12: effective P = 6, matching the training
+# nominal stiffness. The HD-1910 D gain (Kd, EEPROM 22 / RAM 51) must be 0 first.
 # p_scale = 0.5
 
 # Milliamps per `present_current` count. An STS reports 6.5 mA units; a custom model may not.
