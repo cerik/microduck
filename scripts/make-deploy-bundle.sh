@@ -8,7 +8,8 @@
 #   ./scripts/make-deploy-bundle.sh --no-build            # re-package what target/ already holds
 #   ./scripts/make-deploy-bundle.sh --servo-web DIR       # carry servo-web as tools/servo-web (optional)
 #
-# Output: `dist/microduck-bundle-<version>-aarch64.tar.gz`. Copy it to the board, unpack, run
+# Output: `dist/microduck-bundle-<sha7>-<YYYYMMDD-HHMMSS>-aarch64.tar.gz` (time is build start;
+# DUCK_BUILD_TZ overrides the default Asia/Shanghai). Copy it to the board, unpack, run
 # `install.sh`. No signature, no GitHub release, no network on the board — which is the point:
 # this is the path for a board that has never seen a release, where `dev-push.sh` cannot help
 # because there is no `updaterd` to apply it.
@@ -72,6 +73,8 @@ CRATE="$(awk '
 ' Cargo.toml)"
 [ -n "$CRATE" ] || die "cannot read the workspace version from Cargo.toml"
 EPOCH="$(date +%s)"
+BUILD_TZ="${DUCK_BUILD_TZ:-Asia/Shanghai}"
+STAMP="$(TZ="$BUILD_TZ" date +%Y%m%d-%H%M%S)"
 VERSION="${CRATE}-bundle.${EPOCH}.g${SHA7}"
 STAGE="target/bundle/${VERSION}"
 PAYLOAD="${STAGE}/payload"
@@ -319,10 +322,10 @@ printf 'revision=%s\nbuilt=%s\nprofile=%s\n' "$SHA" "$(date -u +%Y-%m-%dT%H:%M:%
     while IFS= read -r f; do sha256sum "$f"; done > MANIFEST.sha256 )
 
 mkdir -p "$OUT"
-# Named by commit, not by the epoch, so re-running the builder overwrites one obvious file
-# instead of leaving a directory of near-identical tarballs to choose from. The version inside
-# carries the epoch, which is what distinguishes two builds of the same commit.
-TAR="${OUT}/microduck-bundle-${SHA7}-b${EPOCH}-aarch64.tar.gz"
+# Named by source commit and build start time in human-readable form, so the archive is easy to
+# identify and two builds of one commit stay distinct. VERSION inside keeps the epoch prerelease
+# that names the installed release directory (`bundle-${VERSION}`).
+TAR="${OUT}/microduck-bundle-${SHA7}-${STAMP}-aarch64.tar.gz"
 say "packing $TAR"
 tar -czf "$TAR" -C "$STAGE" .
 # No `latest` symlink on purpose: it makes `dist/microduck-bundle-*.tar.gz` match two paths, and
