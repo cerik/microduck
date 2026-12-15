@@ -214,9 +214,9 @@ install_missing() {
     [ -n "$missing" ] || return 0
 
     say "installing:$missing"
-    apt-get update -qq || true
+    apt-get update || true
     # shellcheck disable=SC2086  # word-splitting the package list is the point
-    apt-get install -y -qq $missing \
+    apt-get install -y $missing \
         || die "apt failed installing:$missing
   Nothing here is partially usable — webrtcbin without libnice negotiates nothing, and a
   missing encoder is a stream that never starts. Fix the network or the apt sources and
