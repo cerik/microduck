@@ -18,9 +18,8 @@
 # on a robot whose OS updates by A/B slots, this file is the image's and is replaced with it
 # (docs/design/architecture.md, "Where the state lives").
 #
-# Every value that is commented out is the built-in default. The lines NOT commented are
-# this robot's settings, switched on in place in the annotated template. This board is an
-# HD-1910 build: Radxa Zero 3W + Robot HAT + Feetech HD-1910 servos + a DK_IMU2TTL bus IMU.
+# This profile is for the current assembly: Radxa Zero 3W + Robot HAT, HD-1910-C001 servos,
+# and MD-HUB-IMU-01 with its horizontal FT6 IMU.
 
 [board]
 # Which electronic board this robot is built on: "zero3" (the Radxa Zero 3W with the prototype's
@@ -117,9 +116,8 @@ p_scale = 0.5
 # reboot_settle_ms = 1000
 
 # Bus speed in bit/s, and the speed every servo must be at — the startup check rewrites the
-# servos to match it. 1 Mbps is Feetech's factory rate: every HD-1910 ships at it, a
-# DK_IMU2TTL board's firmware is fixed at it, and the Radxa Zero 3W's UART produces it exactly,
-# so nothing on the chain has to be re-provisioned. A replacement servo dropped onto the chain
+# servos to match it. 1 Mbps is Feetech's factory rate for the servos and FT6 board, and the
+# Radxa Zero 3W's UART produces it exactly, so nothing on the chain has to be re-provisioned. A replacement servo dropped onto the chain
 # answers as ID 1 at this rate and is adopted without any rate change first.
 baud_rate = 1000000
 
@@ -128,26 +126,19 @@ baud_rate = 1000000
 # transaction, so this section is ignored on `protocol = "dynamixel-xl330"`.
 [bus.imu]
 
-# "bus" (the imu_to_dxl / DK_IMU2TTL board answers as a servo at `device_id`), "i2c" (a bare
-# LSM6DSV16X on the adapter in `[bus.lsm6dsv16x]`), or "none".
+# "bus" (the MD-HUB-IMU-01 FT6 board answers at `device_id`), "i2c" (a bare LSM6DSV16X
+# on the adapter in `[bus.lsm6dsv16x]`), or "none".
 source = "bus"
 
 # The device ID the bus IMU answers at. 200 on every board seen so far.
 device_id = 200
 
-# Gyro counts per degree/second in the block. 57.1429 is the LSM6DSV16X's own ±500 dps scale,
-# which the official imu_to_dxl block carries; DK_IMU2TTL reports 16.4 because its firmware
-# rescales the same chip into a legacy convention. Getting this wrong raises no error at all —
-# it hands the policy an angular velocity that is silently 3.5x off, which reads as a gait that
-# needs tuning and never gets better.
-gyro_lsb_per_dps = 16.4
+# MD-HUB-IMU-01 FT6 publishes raw ±500 dps counts at 17.50 mdps/count.
+gyro_lsb_per_dps = 57.14285714285714
 
-# Sensor-to-trunk mounting rotation, scalar-first [w, x, y, z]. This is a property of how the
-# board sits on the robot: the default is the `zero3` mounting, a +90 degree rotation about Y
-# from the chip's axes. Wrong by 90 degrees, and the robot believes it is falling while standing
-# still — no electrical check catches it. Verify with `robotctl monitor`: upright [0, 0, -1],
-# nose down [+1, 0, 0], on its side [0, ±1, 0].
-mount = [0.7071067811865476, 0.0, 0.7071067811865476, 0.0]
+# Hip board installed level with chip face up, +X forward, +Y left.
+# Verify gravity and all gyro axes against the assembled board marks.
+mount = [1.0, 0.0, 0.0, 0.0]
 
 # `[bus.lsm6dsv16x]` — read only when `[bus.imu] source = "i2c"`. The chip is served on its own
 # thread rather than the servo bus, so a slow I2C read cannot cost a control tick.
